@@ -11,109 +11,38 @@
 //!
 //! **Held shares (E9):** an [`Owner::held`] position is the owner's own account, so a private
 //! lender's supply and withdraw publish no position at all; such a position can never borrow.
-//! An account holds one market's position, so held lending in a market sits on the owner's
-//! sub-account for it ([`Client::held_account`]): the owner's own keys with an identifier naming
-//! the market, created by the first supply and found again by the wallet's sync.
+//! An account holds one market's position, so held lending in a market sits on a sub-account for
+//! it ([`Client::held_account`]): another private account of the wallet, labelled for the market
+//! ([`held_label`]) and found again after a restore by the market its position names.
 //!
 //! **Screened markets** (`params.pool`, design/screened-markets.md): inflows are paid from the
-//! payer's lots in the pool ([`Funding`], chosen by [`crate::pool::select_spends`]), outflows land
-//! in the recipient's market lot there, and the pool's accounts go last.
+//! payer's lots in the pool ([`Funding`], chosen by [`crate::pool::select_spends`]), and outflows
+//! land in the recipient's market lot there.
 
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bosphorus_core::{MarketOp, PositionOp, WAD, claims, irm, position};
 pub use bosphorus_lending::{
-    Claimed, Config as LendingConfig, Funding, HealthClaim, Instruction, Interval, IrmParams, Liquidation,
-    LiquidationAmount, Market, MarketAccounts, MarketId, MarketParams, Position, Salt, Shard, Window,
+    Claimed, Config as LendingConfig, Funding, HealthClaim, Holding, Interval, IrmParams, Liquidation, LiquidationAmount,
+    Market, MarketAccounts, MarketId, MarketParams, Message, Position, Salt, Shard, Window,
 };
-use bosphorus_lending::{config_id, position_id};
+use bosphorus_lending::{collateral_vault_seed, config_id, config_seed, loan_vault_seed, market_seed, position_id, position_seed};
 pub use common::{HashType, transaction::LeeTransaction};
 use hmac::{Hmac, Mac as _};
-pub use lee_core::encryption::SharedSecretKey;
-use lee::{
-    AccountId, ProgramShardSelector, privacy_preserving_transaction::circuit::ProgramWithDependencies, program::Program,
-};
-use lee_core::{Identifier, PrivateAccountKind, program::PROGRAM_LOADER_ACCOUNT_ID};
+use lee::{AccountId, Actor};
+use lee_core::program::PdaSeed;
 use sequencer_service_rpc::RpcClient as _;
-use wallet::{AccDecodeData, AccountIdentity, AccountMention};
 
 pub use crate::now_ms;
-use crate::{Client, Feed, Holder, LENDING_ELF, ORACLE_ELF, POOL_ELF, TOKEN_ELF, U256};
+use crate::{Client, Feed, Holder, LENDING_ELF, ORACLE_ELF, POOL_ELF, TOKEN_ELF, Tx, U256};
 
 pub const PUBLIC_SALT: Salt = [0; 32];
 
-fn sign(id: AccountId, program: AccountId) -> AccountMention {
-    AccountIdentity::Public(id).select_program_shard(program)
-}
-
-fn read(id: AccountId, program: AccountId) -> AccountMention {
-    AccountIdentity::PublicNoSign(id).select_program_shard(program)
-}
-
-/// A tx's accounts in layout order, remembering which are private (their notes get decoded).
-#[derive(Default)]
-struct Accounts {
-    mentions: Vec<AccountMention>,
-    private: Vec<AccountId>,
-    /// Private accounts this tx creates (a held sub-account's first supply): the wallet must know
-    /// them, empty, before it builds the witnesses ([`Client::create_accounts`]).
-    creates: Vec<(AccountId, PrivateAccountKind)>,
-}
-
-impl Accounts {
-    /// A copy to send (`AccountMention` isn't `Clone`).
-    fn mentions(&self) -> Vec<AccountMention> {
-        self.mentions.iter().map(|m| m.identity.clone().select_program_shard(m.program_account_id)).collect()
-    }
-
-    /// An authorising account: a signing public account or an owned private one (with `ask`).
-    /// The same account may be mentioned again for another shard (E9: held shares).
-    fn signer(&mut self, holder: Holder, program: AccountId) -> &mut Self {
-        if let Holder::Private(id) = holder
-            && !self.private.contains(&id)
-        {
-            self.private.push(id);
-        }
-        self.mentions.push(holder.signer(program));
-        self
-    }
-
-    fn read(&mut self, id: AccountId, program: AccountId) -> &mut Self {
-        self.mentions.push(read(id, program));
-        self
-    }
-
-    /// A position: `holder`'s own account if it holds the shares there (E9), otherwise read only.
-    fn position(&mut self, position: AccountId, holder: Holder, program: AccountId) -> &mut Self {
-        if position == holder.id() { self.signer(holder, program) } else { self.read(position, program) }
-    }
-
-    /// A screened market's pool accounts, last: the config, then the escrow of each asset moved.
-    fn pool(&mut self, params: &MarketParams, assets: &[AccountId]) -> &mut Self {
-        if let Some(pool) = params.pool {
-            self.read(bosphorus_pool::config_id(&pool), pool);
-            for asset in assets {
-                self.read(bosphorus_pool::escrow_id(&pool, asset), *asset);
-            }
-        }
-        self
-    }
-
-    /// A payout account other than `owner` (public, or one of this wallet's private accounts).
-    fn payout(&mut self, to: Option<Holder>, owner: Holder, program: AccountId) -> &mut Self {
-        match to.filter(|to| to.id() != owner.id()) {
-            Some(Holder::Public(id)) => self.read(id, program),
-            Some(to @ Holder::Private(_)) => self.signer(to, program),
-            None => self,
-        }
-    }
-}
-
 /// A position's owner: a wallet account plus the salt that, with it, derives the position
 /// (design §4). Public owners use the zero salt. A `held` position is the owner's own account
-/// (E9): a lender's shares in `shard[lending]` of its private account, with no public trace. It
-/// can supply, withdraw and hold collateral, but never borrow.
+/// (E9): a lender's shares in lending's actor state on its private account, with no public trace.
+/// It can supply, withdraw and hold collateral, but never borrow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
     pub holder: Holder,
@@ -129,22 +58,21 @@ impl Owner {
     pub fn held(holder: Holder) -> Self {
         Self { holder, salt: PUBLIC_SALT, held: true }
     }
+
+    /// How the op names the position.
+    pub fn holding(&self) -> Holding {
+        if self.held { Holding::Held } else { Holding::Position(self.salt) }
+    }
 }
 
-/// Marks a held sub-account's identifier, so the app can tell sub-accounts from the user's own.
-pub const HELD_TAG: [u8; 8] = *b"bos/held";
-
-/// The identifier of a private owner's held sub-account in `market`: `HELD_TAG ‖
-/// SHA-256("/bosphorus/v1/held/" ‖ market)[..24]`. With the owner's keys it derives the account,
-/// so the owner's seed recovers it.
-pub fn held_identifier(market: &MarketId) -> Identifier {
-    use sha2::Digest as _;
-    let hash = sha2::Sha256::new().chain_update(b"/bosphorus/v1/held/").chain_update(market).finalize();
-    let mut value = [0u8; 32];
-    value[..8].copy_from_slice(&HELD_TAG);
-    value[8..].copy_from_slice(&hash[..24]);
-    Identifier::new(value)
+/// The wallet label of a private owner's held sub-account in `market` (`bos-held-<market hex>`),
+/// so the app can tell sub-accounts from the user's own.
+pub fn held_label(market: &MarketId) -> String {
+    format!("{HELD_PREFIX}{}", market_id_hex(market))
 }
+
+/// What every held sub-account's label starts with.
+pub const HELD_PREFIX: &str = "bos-held-";
 
 /// `HMAC-SHA256(secret, "/bosphorus/v1/position-salt/" ‖ market_id ‖ owner ‖ index)`: unlinkable
 /// salts that only the owner's keys can recompute, so positions are recoverable (design §4).
@@ -317,10 +245,10 @@ pub struct Expect {
 }
 
 impl Expect {
-    fn new(ix: &Instruction, on: &On, position: AccountId, change: (Field, &Position, u128), amount: u128, window: Option<Window>, hint: &str) -> Result<Self> {
+    fn new(message: &Message, on: &On, position: AccountId, change: (Field, &Position, u128), amount: u128, window: Option<Window>, hint: &str) -> Result<Self> {
         let (field, before, to) = change;
         Ok(Self {
-            op: ix.name().into(),
+            op: message.name().into(),
             lending: on.lending,
             position,
             field,
@@ -338,7 +266,7 @@ impl Expect {
     }
 
     /// The position is one of this wallet's private accounts (E9: held shares), so its state is
-    /// only known once the tx's note is decoded.
+    /// only known once the wallet syncs past the tx.
     pub fn held(&self) -> bool {
         self.private.contains(&self.position)
     }
@@ -347,26 +275,18 @@ impl Expect {
 /// An op built from state just read and checked with `core` (the program's own maths), ready to
 /// send. [`Client::send`] sends it; `expect` says what it will do.
 pub struct Prepared {
-    ix: Instruction,
+    message: Message,
     pub params: MarketParams,
-    accounts: Accounts,
+    tx: Tx,
     pub payer: Option<AccountId>,
     pub expect: Expect,
 }
 
 impl Prepared {
-    fn new(ix: Instruction, params: MarketParams, accounts: Accounts, payer: Option<AccountId>, mut expect: Expect) -> Result<Self> {
-        ensure!(!zero_amount(&ix), "zero amount");
-        expect.private = accounts.private.clone();
-        Ok(Self { ix, params, accounts, payer, expect })
-    }
-
-    /// The first signing public account: who pays when no payer is given.
-    fn public_signer(&self) -> Option<AccountId> {
-        self.accounts.mentions.iter().find_map(|m| match m.identity {
-            AccountIdentity::Public(id) => Some(id),
-            _ => None,
-        })
+    fn new(message: Message, params: MarketParams, tx: Tx, payer: Option<AccountId>, mut expect: Expect) -> Result<Self> {
+        ensure!(!zero_amount(&message), "zero amount");
+        expect.private = tx.private();
+        Ok(Self { message, params, tx, payer, expect })
     }
 }
 
@@ -374,12 +294,8 @@ impl Prepared {
 #[derive(Clone)]
 pub struct Sent {
     pub hash: HashType,
-    /// One per [`Expect::private`] account, to decode its note once the tx lands.
-    pub secrets: Vec<SharedSecretKey>,
     pub submitted_ms: u64,
     pub proving_ms: Option<u64>,
-    /// The payer and its native balance before (public txs), for the `[measure]` fee.
-    pub fee_from: Option<(AccountId, u128)>,
 }
 
 /// Why the client refused to send, beyond what `core` reports ([`bosphorus_core::Error`]).
@@ -436,21 +352,48 @@ fn check_feed(price: &Interval<U256>, feed: &Feed, params: &MarketParams, window
     })
 }
 
-/// The shard an inflow is paid from, or an outflow paid into: the asset's, or the pool's (lots)
+/// The program an inflow is paid from, or an outflow paid into: the asset's, or the pool's (lots)
 /// in a screened market.
-fn money_shard(params: &MarketParams, asset: AccountId) -> AccountId {
+fn money_program(params: &MarketParams, asset: AccountId) -> AccountId {
     params.pool.unwrap_or(asset)
 }
 
-/// A zero amount fails in `plan`, and a zero delta would pass the post-tx checks.
-fn zero_amount(ix: &Instruction) -> bool {
-    match ix {
-        Instruction::Supply { assets, .. }
-        | Instruction::SupplyCollateral { assets, .. }
-        | Instruction::WithdrawCollateral { assets, .. }
-        | Instruction::Borrow { assets, .. } => *assets == 0,
-        Instruction::Withdraw { shares, .. } | Instruction::Repay { shares, .. } => *shares == 0,
+/// A zero amount fails in the program, and a zero delta would pass the post-tx checks.
+fn zero_amount(message: &Message) -> bool {
+    match message {
+        Message::Supply { assets, .. }
+        | Message::SupplyCollateral { assets, .. }
+        | Message::WithdrawCollateral { assets, .. }
+        | Message::Borrow { assets, .. } => *assets == 0,
+        Message::Withdraw { shares, .. } | Message::Repay { shares, .. } => *shares == 0,
         _ => false,
+    }
+}
+
+/// The asset program's bytecode: our token, or the pool for its lots.
+fn asset_elf(params: &MarketParams, program: AccountId) -> &'static [u8] {
+    if Some(program) == params.pool { POOL_ELF } else { TOKEN_ELF }
+}
+
+/// The market's vaults, the pool's accounts of a screened market, and the programs every op of
+/// the market may reach.
+fn market_tx(tx: &mut Tx, lending: AccountId, params: &MarketParams) {
+    tx.program(lending, LENDING_ELF);
+    for asset in params.checked_assets() {
+        tx.program(asset, asset_elf(params, asset));
+    }
+}
+
+/// A vault of the market, admitted by its evidence while it is fresh.
+fn vault(tx: &mut Tx, lending: AccountId, seed: PdaSeed, asset: AccountId) {
+    tx.pda(lending, seed, asset);
+}
+
+/// A screened market's pool accounts for `asset`: the config and the escrow.
+fn pool_accounts(tx: &mut Tx, params: &MarketParams, asset: AccountId) {
+    if let Some(pool) = params.pool {
+        tx.read(bosphorus_pool::config_id(&pool), pool);
+        tx.pda(pool, bosphorus_pool::escrow_seed(&asset), asset);
     }
 }
 
@@ -514,13 +457,14 @@ pub fn position_status(market: &Market, p: &Position, feed: &Feed, now_ms: u64) 
 }
 
 impl Client {
-    /// A private account of this wallet (E9: held shares) is read from the wallet's own copy.
-    async fn lending_shard(&self, account: AccountId, lending: AccountId) -> Result<Option<Shard>> {
+    /// Lending's actor state on `account`: a private account of this wallet (E9: held shares) from
+    /// the wallet's own copy, any other from the sequencer.
+    async fn lending_state(&self, account: AccountId, lending: AccountId) -> Result<Option<Shard>> {
         let account = match self.wallet.get_account_private(account) {
             Some(account) => account,
-            None => self.wallet.get_account_view(ProgramShardSelector::new(account, lending)).await?,
+            None => self.wallet.get_account_view(Actor::new(account, lending)).await?.unwrap_or_default(),
         };
-        let data = account.data.shard(lending);
+        let data = account.data.actor_state(lending);
         if data.is_empty() {
             return Ok(None);
         }
@@ -528,14 +472,14 @@ impl Client {
     }
 
     pub async fn lending_config(&self, lending: AccountId) -> Result<LendingConfig> {
-        match self.lending_shard(config_id(&lending), lending).await? {
+        match self.lending_state(config_id(&lending), lending).await? {
             Some(Shard::Config(config)) => Ok(config),
             _ => bail!("lending {lending} isn't initialised"),
         }
     }
 
     pub async fn market(&self, lending: AccountId, id: &MarketId) -> Result<Market> {
-        match self.lending_shard(MarketAccounts::new(&lending, id).market, lending).await? {
+        match self.lending_state(MarketAccounts::new(&lending, id).market, lending).await? {
             Some(Shard::Market(market)) => Ok(market),
             _ => bail!("no market {}", market_id_hex(id)),
         }
@@ -543,7 +487,7 @@ impl Client {
 
     /// `None` for a position that has never been used.
     pub async fn position(&self, lending: AccountId, position: AccountId) -> Result<Option<Position>> {
-        match self.lending_shard(position, lending).await? {
+        match self.lending_state(position, lending).await? {
             None => Ok(None),
             Some(Shard::Position(p)) => Ok(Some(p)),
             Some(_) => bail!("{position} is not a position"),
@@ -565,68 +509,76 @@ impl Client {
         Ok(markets)
     }
 
-    async fn send_lending(&self, lending: AccountId, accounts: Vec<AccountMention>, ix: Instruction, payer: Option<AccountId>) -> Result<()> {
-        ensure!(!zero_amount(&ix), "zero amount");
-        self.send_public(&format!("lending.{}", ix.name()), lending, accounts, ix, payer).await?;
-        Ok(())
-    }
-
-    /// `lending` and the market's assets, each checked to run this client's bytecode: a tx that
-    /// moves tokens runs the asset programs with the signer's authority over all its balances
-    /// (findings F1), and a private tx must be proven with exactly the deployed code.
-    async fn market_programs(&self, lending: AccountId, params: &MarketParams) -> Result<ProgramWithDependencies> {
-        let elf = |program| if Some(program) == params.pool { POOL_ELF } else { TOKEN_ELF };
-        let deps: Vec<_> = params.checked_assets().into_iter().map(|program| (program, elf(program))).collect();
-        self.program_with(lending, LENDING_ELF, &deps).await
-    }
-
     /// Errors unless the market's lending program, assets and oracle all run this client's
-    /// bytecode. A keeper checks this before acting on a market it discovered (findings F1).
+    /// bytecode. A keeper checks this before acting on a market it discovered.
     pub async fn check_market_code(&self, lending: AccountId, params: &MarketParams) -> Result<()> {
-        self.market_programs(lending, params).await?;
+        self.check_program(lending, LENDING_ELF).await?;
+        for asset in params.checked_assets() {
+            self.check_program(asset, asset_elf(params, asset)).await?;
+        }
         self.check_program(params.oracle_program, ORACLE_ELF).await
     }
 
-    /// Sends a prepared op: a public tx, or a private one if any account is private (proven here,
-    /// ~10 min on the testnet; fee-exempt). Doesn't wait for inclusion.
-    pub async fn send(&self, p: &Prepared) -> Result<Sent> {
-        let program = self.market_programs(p.expect.lending, &p.params).await?;
-        let data = Program::serialize_instruction(&p.ix)?;
-        if !p.expect.is_private() {
-            let payer = p.payer.or_else(|| p.public_signer());
-            let fee_from = match payer {
-                Some(payer) => Some((payer, self.check_payer(payer).await?)),
-                None => None,
-            };
-            let submitted_ms = now_ms()?;
-            let hash = self
-                .wallet
-                .send_pub_tx_paid_by(p.accounts.mentions(), data, p.expect.lending, p.payer)
-                .await
-                .map_err(crate::send_error)?;
-            return Ok(Sent { hash, secrets: vec![], submitted_ms, proving_ms: None, fee_from });
+    /// The seed of `position` in `market` if it is one of this wallet's: a public account's
+    /// zero-salt position, or a private account's salted one (indices 0..8). A fresh position is
+    /// admitted by this seed.
+    fn own_position_seed(&self, lending: AccountId, market: &MarketId, position: AccountId) -> Option<PdaSeed> {
+        let key_chain = self.wallet.storage().key_chain();
+        for (id, _) in key_chain.public_account_ids() {
+            if position_id(&lending, market, &id, &PUBLIC_SALT) == position {
+                return Some(position_seed(market, &id, &PUBLIC_SALT));
+            }
         }
-        let started = now_ms()?;
-        let (hash, secrets) = self
-            .wallet
-            .send_privacy_preserving_tx(p.accounts.mentions(), data, &program)
-            .await
-            .map_err(crate::send_error)?;
-        let submitted_ms = now_ms()?;
-        eprintln!("private tx {hash} proved and sent in {:.1} s", (submitted_ms - started) as f64 / 1000.0);
-        ensure!(secrets.len() == p.expect.private.len(), "{} shared secrets for {} private accounts", secrets.len(), p.expect.private.len());
-        Ok(Sent { hash, secrets, submitted_ms, proving_ms: Some(submitted_ms - started), fee_from: None })
+        for (id, _) in key_chain.private_account_ids() {
+            for index in 0..8 {
+                let Ok(owner) = self.owner(Holder::Private(id), market, index) else { continue };
+                if position_id(&lending, market, &id, &owner.salt) == position {
+                    return Some(position_seed(market, &id, &owner.salt));
+                }
+            }
+        }
+        None
     }
 
-    /// Findings F7: the sequencer refuses a tx whose payer can't cover its fee reserve, with an
-    /// opaque error. Checks the execution part (`gas_limit × base_fee_exec`) and returns the
-    /// payer's balance.
+    /// Mentions `position` for an op whose root is `user`'s: nothing when the root holds it (E9),
+    /// one of this wallet's private accounts when it holds it (a held sub-account), else the
+    /// public PDA, with its seed while it is fresh.
+    async fn mention_position(&self, tx: &mut Tx, on: &On, user: Holder, position: AccountId) -> Result<()> {
+        let lending = on.lending;
+        if position == user.id() {
+            return Ok(());
+        }
+        if self.wallet.get_account_private(position).is_some() {
+            tx.receive(position, lending);
+            return Ok(());
+        }
+        if self.position(lending, position).await?.is_some() {
+            tx.read(position, lending);
+            return Ok(());
+        }
+        let seed = self
+            .own_position_seed(lending, &on.market, position)
+            .with_context(|| format!("{position} is a new position that isn't this wallet's: its owner opens it"))?;
+        tx.pda(lending, seed, lending);
+        Ok(())
+    }
+
+    /// Sends a prepared op: a public tx, or a private one if any account is private (proven here;
+    /// its fee paid from a private account of it). Doesn't wait for inclusion.
+    pub async fn send(&self, p: &Prepared) -> Result<Sent> {
+        let submitted_ms = now_ms()?;
+        let (hash, proving_ms) = self.submit(&p.tx, &p.message, p.payer).await?;
+        Ok(Sent { hash, submitted_ms, proving_ms })
+    }
+
     /// The native a payer must hold to send a public tx: `gas_limit × base_fee_exec`.
     pub async fn fee_reserve(&self) -> Result<u128> {
         let fees = self.wallet.client_owned().get_fee_state().await?;
         Ok(u128::from(self.wallet.config().gas_limit) * u128::from(fees.base_fee_exec))
     }
 
+    /// Findings F7: the sequencer refuses a tx whose payer can't cover its fee reserve, with an
+    /// opaque error. Returns the payer's balance.
     pub(crate) async fn check_payer(&self, payer: AccountId) -> Result<u128> {
         let balance = self.native_balance(payer).await?;
         let reserve = self.fee_reserve().await?;
@@ -636,21 +588,19 @@ impl Client {
         Ok(balance)
     }
 
-    /// Records a landed tx: the `[measure]` line, its private notes into the wallet, then checks
-    /// the position moved as expected.
-    pub async fn finish(&mut self, expect: &Expect, sent: &Sent, tx: &LeeTransaction, block: u64) -> Result<()> {
+    /// Records a landed tx: checks its receipt, logs the `[measure]` line, syncs this wallet's
+    /// private accounts past it, then checks the position moved as expected.
+    pub async fn finish(&mut self, expect: &Expect, sent: &Sent, block: u64) -> Result<()> {
         eprintln!("tx {} included in block {block}", sent.hash);
-        let fee = match sent.fee_from {
-            Some((payer, before)) => Some(before.saturating_sub(self.native_balance(payer).await?)),
-            None => None,
-        };
+        let receipt = self.wallet.client_owned().get_transaction_receipt(sent.hash).await?;
+        if let Some(receipt) = &receipt {
+            ensure!(receipt.success, "{} (the tx reverted in block {block})", expect.hint);
+        }
+        let fee = receipt.map(|r| r.fee.fee_base + u128::from(r.fee.tip));
         let kind = if expect.is_private() { "private" } else { "public" };
         self.measure(&format!("lending.{}", expect.op), kind, sent.hash, sent.submitted_ms, sent.proving_ms, block, fee).await;
         if expect.is_private() {
-            let LeeTransaction::PrivacyPreserving(tx) = tx else { bail!("expected a private tx") };
-            let decode: Vec<_> = sent.secrets.iter().zip(&expect.private).map(|(secret, id)| AccDecodeData::Decode(*secret, *id)).collect();
-            self.wallet.decode_insert_privacy_preserving_transaction_results(tx, &decode)?;
-            self.wallet.store_persistent_data()?;
+            self.sync_to(block).await?;
         }
         let now = self.field_now(expect).await?;
         ensure!(now == expect.to, "{} (position {} {} is {now}, expected {})", expect.hint, expect.field.name(), expect.from, expect.to);
@@ -658,43 +608,54 @@ impl Client {
     }
 
     /// The position's `expect.field` as it is now. A held position (E9) is read from the wallet's
-    /// copy, which only moves once its note is decoded.
+    /// copy, which only moves once the wallet syncs past the tx.
     pub async fn field_now(&self, expect: &Expect) -> Result<u128> {
         Ok(expect.field.of(&self.position_or_default(expect.lending, expect.position).await?))
     }
 
     /// Sends, waits for inclusion and checks. Returns `expect.amount`.
     pub async fn execute(&mut self, p: Prepared) -> Result<u128> {
-        self.create_accounts(&p)?;
         let sent = self.send(&p).await?;
         let not_included = if p.expect.is_private() { "private tx not included (a claim failed at settlement?)" } else { "tx not included" };
-        let (tx, block) = self.wallet.poll_transaction(sent.hash).await.context(not_included)?;
-        self.finish(&p.expect, &sent, &tx, block).await?;
+        let (_, block) = self.wallet.poll_transaction(sent.hash).await.context(not_included)?;
+        self.finish(&p.expect, &sent, block).await?;
         Ok(p.expect.amount)
     }
 
-    /// Registers the private accounts `p` creates, empty, so the wallet proves their creation.
-    pub fn create_accounts(&mut self, p: &Prepared) -> Result<()> {
-        for (id, kind) in &p.accounts.creates {
-            self.wallet.storage_mut().key_chain_mut().insert_private_account(*id, kind.clone(), lee::Account::default())?;
+    /// `owner`'s held sub-account in `market`, if the wallet has one ([`held_label`]).
+    pub fn held_sub(&self, market: &MarketId) -> Option<AccountId> {
+        let label = held_label(market).parse().ok()?;
+        match self.wallet.storage().resolve_label(&label)? {
+            wallet::account::AccountIdWithPrivacy::Private(id) => Some(id),
+            wallet::account::AccountIdWithPrivacy::Public(_) => None,
         }
-        Ok(())
     }
 
-    /// `owner`'s held sub-account in `market` and its kind (see [`held_identifier`]).
-    pub fn held_sub(&self, owner: AccountId, market: &MarketId) -> Result<(AccountId, PrivateAccountKind)> {
-        let found = self.wallet.storage().key_chain().private_account(owner).with_context(|| format!("{owner} isn't a private account of this wallet"))?;
-        let kind = PrivateAccountKind::Regular(held_identifier(market));
-        Ok((AccountId::for_private_account(&found.key_chain.nullifier_public_key, &found.key_chain.viewing_public_key, &kind), kind))
+    /// Whether `id` is one of this wallet's held sub-accounts.
+    pub fn is_held_sub(&self, id: AccountId) -> bool {
+        self.wallet
+            .storage()
+            .labels_for_account(wallet::account::AccountIdWithPrivacy::Private(id))
+            .any(|label| label.to_string().starts_with(HELD_PREFIX))
     }
 
-    /// Where a private `owner` holds its lending in `market` (E9): the owner's own account if its
-    /// shard already names this market (held before sub-accounts), else its sub-account.
-    pub async fn held_account(&self, lending: AccountId, owner: AccountId, market: &MarketId) -> Result<AccountId> {
-        if self.position(lending, owner).await?.is_some_and(|p| p.market_id == *market) {
-            return Ok(owner);
+    /// A new private account for held lending in `market`, labelled for it, saved at once.
+    pub fn new_held_sub(&mut self, market: &MarketId) -> Result<AccountId> {
+        let id = self.wallet.create_new_account_private(None).0;
+        let label = held_label(market).parse().map_err(|e| anyhow!("{e:?}"))?;
+        self.wallet.storage_mut().add_label(label, wallet::account::AccountIdWithPrivacy::Private(id))?;
+        self.wallet.store_persistent_data()?;
+        Ok(id)
+    }
+
+    /// Where a private `owner` holds its lending in `market` (E9): the owner's own account if it
+    /// holds nothing yet or already this market, else the wallet's sub-account for the market.
+    /// `None` when that is needed but doesn't exist yet ([`Self::new_held_sub`] makes it).
+    pub async fn held_account(&self, lending: AccountId, owner: AccountId, market: &MarketId) -> Result<Option<AccountId>> {
+        if self.position(lending, owner).await?.is_none_or(|p| p.market_id == *market) {
+            return Ok(Some(owner));
         }
-        Ok(self.held_sub(owner, market)?.0)
+        Ok(self.held_sub(market))
     }
 
     /// `holder`'s position number `index` in a market. Private owners get a derived salt; public
@@ -705,17 +666,20 @@ impl Client {
                 ensure!(index == 0, "public owners have one position per market (index 0)");
                 Ok(Owner::public(id))
             }
-            Holder::Private(id) => {
-                let found = self
-                    .wallet
-                    .storage()
-                    .key_chain()
-                    .private_account(id)
-                    .with_context(|| format!("{id} isn't a private account in this wallet"))?;
-                let secret = found.key_chain.secret_spending_key.0;
-                Ok(Owner { holder, salt: position_salt(&secret, market, &id, index), held: false })
-            }
+            Holder::Private(id) => Ok(Owner { holder, salt: position_salt(&self.salt_secret(id)?, market, &id, index), held: false }),
         }
+    }
+
+    /// The secret `id`'s position salts are keyed with: its spending key, which only its holder
+    /// knows (the disclosure proofs recompute the salt from it too).
+    pub fn salt_secret(&self, id: AccountId) -> Result<[u8; 32]> {
+        let found = self
+            .wallet
+            .storage()
+            .key_chain()
+            .private_account(id)
+            .with_context(|| format!("{id} isn't a private account in this wallet"))?;
+        Ok(found.key_chain.secret_spending_key.0)
     }
 
     /// Recovery (design §4): `holder`'s positions in a market, walking indices until one is unused.
@@ -752,21 +716,40 @@ impl Client {
         Ok(Some(Funding { spends, root: set.root }))
     }
 
+    /// An inflow's payer: its grant over its balance of `asset`, or over its lots in a screened
+    /// market, and the vault it pays into.
+    fn pay_in(tx: &mut Tx, on: &On, params: &MarketParams, payer: Holder, asset: AccountId, vault_seed: PdaSeed) {
+        tx.sign(payer, money_program(params, asset));
+        vault(tx, on.lending, vault_seed, asset);
+        pool_accounts(tx, params, asset);
+    }
+
+    /// An outflow from the vault of `vault_seed` to `to`: its balance of `asset`, or its market lot.
+    /// Returns the address to pay.
+    fn pay_out(tx: &mut Tx, on: &On, params: &MarketParams, to: Holder, asset: AccountId, vault_seed: PdaSeed) -> AccountId {
+        vault(tx, on.lending, vault_seed, asset);
+        pool_accounts(tx, params, asset);
+        tx.pay_to(to, money_program(params, asset))
+    }
+
     // ---- admin ----------------------------------------------------------------------------
 
     /// Signed by the lending program's own header key (held by this wallet if it deployed it).
     pub async fn lending_init(&self, lending: AccountId, admin: AccountId, fee_recipient: AccountId, payer: AccountId) -> Result<()> {
-        let accounts = vec![sign(lending, lending), read(config_id(&lending), lending)];
-        self.send_lending(lending, accounts, Instruction::Init { admin, fee_recipient }, Some(payer)).await?;
+        let mut tx = Tx::root(Holder::Public(lending), lending);
+        tx.pda(lending, config_seed(), lending).program(lending, LENDING_ELF);
+        self.send_tx("lending.init", &tx, Message::Init { admin, fee_recipient }, Some(payer)).await?;
         let config = self.lending_config(lending).await?;
         ensure!(config.admin == admin, "init didn't apply: {config:?}");
         Ok(())
     }
 
-    pub async fn lending_admin(&self, lending: AccountId, admin: AccountId, ix: Instruction, payer: Option<AccountId>) -> Result<LendingConfig> {
+    /// An admin op at the config, signed by `admin`.
+    pub async fn lending_admin(&self, lending: AccountId, admin: AccountId, message: Message, payer: Option<AccountId>) -> Result<LendingConfig> {
         let before = self.lending_config(lending).await?;
-        let accounts = vec![sign(admin, lending), read(config_id(&lending), lending)];
-        self.send_lending(lending, accounts, ix, payer).await?;
+        let mut tx = Tx::root_at(config_id(&lending), lending);
+        tx.sign(Holder::Public(admin), lending).program(lending, LENDING_ELF);
+        self.send_tx(&format!("lending.{}", message.name()), &tx, message, payer).await?;
         let after = self.lending_config(lending).await?;
         ensure!(after != before, "admin op didn't apply (is {admin} the admin? already set?)");
         Ok(after)
@@ -775,8 +758,9 @@ impl Client {
     pub async fn set_fee(&self, on: &On, admin: AccountId, fee: u128) -> Result<()> {
         let (lending, market) = (on.lending, self.market(on.lending, &on.market).await?);
         let window = on.claims.claims(&market, now_ms()?)?.window;
-        let accounts = vec![sign(admin, lending), read(config_id(&lending), lending), read(on.accounts().market, lending)];
-        self.send_lending(lending, accounts, Instruction::SetFee { params: market.params, fee, window }, on.payer).await?;
+        let mut tx = Tx::root_at(config_id(&lending), lending);
+        tx.sign(Holder::Public(admin), lending).read(on.accounts().market, lending).program(lending, LENDING_ELF);
+        self.send_tx("lending.set_fee", &tx, Message::SetFee { params: market.params, fee, window }, on.payer).await?;
         let after = self.market(lending, &on.market).await?;
         ensure!(after.state.fee == fee, "set fee didn't apply");
         Ok(())
@@ -784,20 +768,16 @@ impl Client {
 
     // ---- markets and positions ---------------------------------------------------------------
 
-    /// The assets' image ids are read from their headers; the config must have enabled them.
+    /// Permissionless for the LLTVs, IRMs and asset instances the config enabled.
     pub async fn create_market(&self, lending: AccountId, params: MarketParams, cfg: &ClaimConfig, payer: AccountId) -> Result<MarketId> {
         let id = params.id();
         let window = Window { t: now_ms()?.saturating_sub(cfg.lag_ms), w: cfg.window_ms };
-        let mut accounts = vec![read(config_id(&lending), lending), read(MarketAccounts::new(&lending, &id).market, lending)];
-        let mut images = vec![];
-        for asset in params.checked_assets() {
-            images.push(self.header(asset).await?.image_id);
-            accounts.push(read(asset, PROGRAM_LOADER_ACCOUNT_ID));
-        }
-        self.send_lending(lending, accounts, Instruction::CreateMarket { params, window, images }, Some(payer)).await?;
+        let mut tx = Tx::root_at(config_id(&lending), lending);
+        tx.pda(lending, market_seed(&id), lending).program(lending, LENDING_ELF);
+        self.send_tx("lending.create_market", &tx, Message::CreateMarket { params, window }, Some(payer)).await?;
         self.market(lending, &id)
             .await
-            .context("create_market didn't apply (LLTV, IRM and asset bytecode enabled? already exists?)")?;
+            .context("create_market didn't apply (LLTV, IRM and assets enabled? already exists?)")?;
         Ok(id)
     }
 
@@ -813,28 +793,17 @@ impl Client {
         let rs = Interval { lo: 0, hi: c.rs.hi };
         let shares = claims::supply_shares(assets, &rs)?;
         let (m, loan) = (on.accounts(), market.params.loan_asset);
-        let mut accounts = Accounts::default();
-        let paid_from = money_shard(&market.params, loan);
-        accounts.read(m.market, lending);
-        match from {
-            Holder::Private(owner) if position != owner && self.held_sub(owner, &on.market).is_ok_and(|(sub, _)| sub == position) => {
-                accounts.signer(Holder::Private(position), lending);
-                if self.wallet.storage().key_chain().private_account(position).is_none() {
-                    accounts.creates.push(self.held_sub(owner, &on.market)?);
-                }
-            }
-            _ => {
-                accounts.position(position, from, lending);
-            }
-        }
-        accounts.signer(from, paid_from).read(m.loan_vault, loan);
-        accounts.pool(&market.params, &[loan]);
+        let mut tx = Tx::root(from, lending);
+        tx.read(m.market, lending);
+        self.mention_position(&mut tx, on, from, position).await?;
+        Self::pay_in(&mut tx, on, &market.params, from, loan, loan_vault_seed(&on.market));
+        market_tx(&mut tx, lending, &market.params);
         let before = self.position_or_default(lending, position).await?;
         simulate(&market, &before, Some((c.window.t, MarketOp::Supply { rs, assets, shares })), &PositionOp::Supply { shares })?;
         let funding = self.funding(&market.params, from, loan, assets).await?;
-        let ix = Instruction::Supply { params: market.params.clone(), assets, rs, window: c.window, funding };
-        let expect = Expect::new(&ix, on, position, (Field::SupplyShares, &before, before.supply_shares + shares), shares, Some(c.window), "supply didn't apply")?;
-        Prepared::new(ix, market.params, accounts, on.payer, expect)
+        let message = Message::Supply { params: market.params.clone(), assets, rs, window: c.window, funding, position };
+        let expect = Expect::new(&message, on, position, (Field::SupplyShares, &before, before.supply_shares + shares), shares, Some(c.window), "supply didn't apply")?;
+        Prepared::new(message, market.params, tx, on.payer, expect)
     }
 
     /// Withdraws `shares` of `owner`'s supply to `to` (default: the owner). Returns the assets.
@@ -849,15 +818,17 @@ impl Client {
         let rs = Interval { lo: c.rs.lo, hi: u128::MAX };
         let assets = claims::withdraw_assets(shares, &rs)?;
         let (m, loan, position) = (on.accounts(), market.params.loan_asset, on.position(owner));
-        let mut accounts = Accounts::default();
-        accounts.signer(owner.holder, loan).read(m.market, lending).position(position, owner.holder, lending).read(m.loan_vault, loan);
-        accounts.payout(to, owner.holder, money_shard(&market.params, loan)).pool(&market.params, &[loan]);
+        let mut tx = Tx::root(owner.holder, lending);
+        tx.read(m.market, lending);
+        self.mention_position(&mut tx, on, owner.holder, position).await?;
+        let to = Self::pay_out(&mut tx, on, &market.params, to.unwrap_or(owner.holder), loan, loan_vault_seed(&on.market));
+        market_tx(&mut tx, lending, &market.params);
         let before = self.position_or_default(lending, position).await?;
         simulate(&market, &before, Some((c.window.t, MarketOp::Withdraw { rs, shares, assets })), &PositionOp::Withdraw { shares })?;
-        let ix = Instruction::Withdraw { params: market.params.clone(), shares, salt: owner.salt, rs, window: c.window };
-        let to = before.supply_shares - shares;
-        let expect = Expect::new(&ix, on, position, (Field::SupplyShares, &before, to), assets, Some(c.window), "withdraw didn't apply (liquidity? shares?)")?;
-        Prepared::new(ix, market.params, accounts, on.payer, expect)
+        let message = Message::Withdraw { params: market.params.clone(), shares, holding: owner.holding(), rs, window: c.window, to };
+        let after = before.supply_shares - shares;
+        let expect = Expect::new(&message, on, position, (Field::SupplyShares, &before, after), assets, Some(c.window), "withdraw didn't apply (liquidity? shares?)")?;
+        Prepared::new(message, market.params, tx, on.payer, expect)
     }
 
     pub async fn supply_collateral(&mut self, on: &On, from: Holder, position: AccountId, assets: u128) -> Result<()> {
@@ -868,16 +839,17 @@ impl Client {
     pub async fn prepare_supply_collateral(&self, on: &On, from: Holder, position: AccountId, assets: u128) -> Result<Prepared> {
         // The market isn't touched by this op, so check it exists here.
         let (lending, market) = (on.lending, self.market(on.lending, &on.market).await?);
-        let (m, coll) = (on.accounts(), market.params.collateral_asset);
-        let mut accounts = Accounts::default();
-        accounts.position(position, from, lending).signer(from, money_shard(&market.params, coll)).read(m.collateral_vault, coll);
-        accounts.pool(&market.params, &[coll]);
+        let coll = market.params.collateral_asset;
+        let mut tx = Tx::root(from, lending);
+        self.mention_position(&mut tx, on, from, position).await?;
+        Self::pay_in(&mut tx, on, &market.params, from, coll, collateral_vault_seed(&on.market));
+        market_tx(&mut tx, lending, &market.params);
         let before = self.position_or_default(lending, position).await?;
         simulate(&market, &before, None, &PositionOp::SupplyCollateral { assets })?;
         let funding = self.funding(&market.params, from, coll, assets).await?;
-        let ix = Instruction::SupplyCollateral { params: market.params.clone(), assets, funding };
-        let expect = Expect::new(&ix, on, position, (Field::Collateral, &before, before.collateral + assets), assets, None, "supply_collateral didn't apply")?;
-        Prepared::new(ix, market.params, accounts, on.payer, expect)
+        let message = Message::SupplyCollateral { params: market.params.clone(), assets, funding, position };
+        let expect = Expect::new(&message, on, position, (Field::Collateral, &before, before.collateral + assets), assets, None, "supply_collateral didn't apply")?;
+        Prepared::new(message, market.params, tx, on.payer, expect)
     }
 
     /// Without debt this skips the oracle and the market (so it works with a stale feed).
@@ -890,29 +862,29 @@ impl Client {
         let (lending, market) = (on.lending, self.market(on.lending, &on.market).await?);
         let (m, coll, position) = (on.accounts(), market.params.collateral_asset, on.position(owner));
         let before = self.position_or_default(lending, position).await?;
-        let mut accounts = Accounts::default();
-        accounts.signer(owner.holder, coll);
+        let mut tx = Tx::root(owner.holder, lending);
+        self.mention_position(&mut tx, on, owner.holder, position).await?;
         let health = if before.borrow_shares == 0 {
-            accounts.position(position, owner.holder, lending);
             simulate(&market, &before, None, &PositionOp::WithdrawCollateral { assets, health: None })?;
             None
         } else {
             let c = on.claims.claims(&market, now_ms()?)?;
             let feed = self.feed(market.params.oracle_feed, market.params.oracle_program).await?;
-            let oracle = (market.params.oracle_feed, market.params.oracle_program);
-            accounts.read(m.market, lending).position(position, owner.holder, lending).read(oracle.0, oracle.1);
+            tx.read(m.market, lending).read(market.params.oracle_feed, market.params.oracle_program);
+            tx.program(market.params.oracle_program, ORACLE_ELF);
             let claim = HealthClaim { price: on.claims.price(&feed)?, rb: Interval { lo: 0, hi: c.rb.hi }, window: c.window };
             check_feed(&claim.price, &feed, &market.params, &c.window)?;
             let health = Some(claims::health(&claim.price, &claim.rb, market.params.lltv)?);
             simulate(&market, &before, Some((c.window.t, MarketOp::Check { rb: claim.rb })), &PositionOp::WithdrawCollateral { assets, health })?;
             Some(claim)
         };
-        accounts.read(m.collateral_vault, coll).payout(to, owner.holder, money_shard(&market.params, coll)).pool(&market.params, &[coll]);
+        let to = Self::pay_out(&mut tx, on, &market.params, to.unwrap_or(owner.holder), coll, collateral_vault_seed(&on.market));
+        market_tx(&mut tx, lending, &market.params);
         let window = health.map(|h| h.window);
-        let ix = Instruction::WithdrawCollateral { params: market.params.clone(), assets, salt: owner.salt, health };
-        let to = before.collateral - assets;
-        let expect = Expect::new(&ix, on, position, (Field::Collateral, &before, to), assets, window, "withdraw_collateral didn't apply (health? price?)")?;
-        Prepared::new(ix, market.params, accounts, on.payer, expect)
+        let message = Message::WithdrawCollateral { params: market.params.clone(), assets, holding: owner.holding(), health, to };
+        let after = before.collateral - assets;
+        let expect = Expect::new(&message, on, position, (Field::Collateral, &before, after), assets, window, "withdraw_collateral didn't apply (health? price?)")?;
+        Prepared::new(message, market.params, tx, on.payer, expect)
     }
 
     /// Borrows `assets` against `owner`'s position, paid to `to` (default: the owner). Returns the
@@ -931,22 +903,19 @@ impl Client {
         check_feed(&claim.price, &feed, &market.params, &c.window)?;
         let shares = claims::borrow_shares(assets, &c.rb)?;
         let (m, loan, position) = (on.accounts(), market.params.loan_asset, on.position(owner));
-        let mut accounts = Accounts::default();
-        accounts
-            .signer(owner.holder, loan)
-            .read(m.market, lending)
-            .read(position, lending)
-            .read(market.params.oracle_feed, market.params.oracle_program)
-            .read(m.loan_vault, loan)
-            .payout(to, owner.holder, money_shard(&market.params, loan))
-            .pool(&market.params, &[loan]);
+        let mut tx = Tx::root(owner.holder, lending);
+        tx.read(m.market, lending);
+        self.mention_position(&mut tx, on, owner.holder, position).await?;
+        tx.read(market.params.oracle_feed, market.params.oracle_program).program(market.params.oracle_program, ORACLE_ELF);
+        let to = Self::pay_out(&mut tx, on, &market.params, to.unwrap_or(owner.holder), loan, loan_vault_seed(&on.market));
+        market_tx(&mut tx, lending, &market.params);
         let before = self.position_or_default(lending, position).await?;
         let health = claims::health(&claim.price, &claim.rb, market.params.lltv)?;
         simulate(&market, &before, Some((c.window.t, MarketOp::Borrow { rb: c.rb, assets, shares })), &PositionOp::Borrow { shares, health })?;
-        let ix = Instruction::Borrow { params: market.params.clone(), assets, salt: owner.salt, health: claim };
-        let to = before.borrow_shares + shares;
-        let expect = Expect::new(&ix, on, position, (Field::BorrowShares, &before, to), shares, Some(c.window), "borrow didn't apply (health? liquidity? price fresh?)")?;
-        Prepared::new(ix, market.params, accounts, on.payer, expect)
+        let message = Message::Borrow { params: market.params.clone(), assets, salt: owner.salt, health: claim, to };
+        let after = before.borrow_shares + shares;
+        let expect = Expect::new(&message, on, position, (Field::BorrowShares, &before, after), shares, Some(c.window), "borrow didn't apply (health? liquidity? price fresh?)")?;
+        Prepared::new(message, market.params, tx, on.payer, expect)
     }
 
     /// Repays `shares` of `position`'s debt from `from`. Returns the assets paid.
@@ -968,17 +937,18 @@ impl Client {
         let rb = Interval { lo: 0, hi: c.rb.hi };
         let assets = claims::repay_assets(shares, &rb)?;
         let (m, loan) = (on.accounts(), market.params.loan_asset);
-        let mut accounts = Accounts::default();
-        let paid_from = money_shard(&market.params, loan);
-        accounts.read(m.market, lending).position(position, from, lending).signer(from, paid_from).read(m.loan_vault, loan);
-        accounts.pool(&market.params, &[loan]);
+        let mut tx = Tx::root(from, lending);
+        tx.read(m.market, lending);
+        self.mention_position(&mut tx, on, from, position).await?;
+        Self::pay_in(&mut tx, on, &market.params, from, loan, loan_vault_seed(&on.market));
+        market_tx(&mut tx, lending, &market.params);
         let before = self.position_or_default(lending, position).await?;
         simulate(&market, &before, Some((c.window.t, MarketOp::Repay { rb, shares, assets })), &PositionOp::Repay { shares })?;
         let funding = self.funding(&market.params, from, loan, assets).await?;
-        let ix = Instruction::Repay { params: market.params.clone(), shares, rb, window: c.window, funding };
-        let to = before.borrow_shares - shares;
-        let expect = Expect::new(&ix, on, position, (Field::BorrowShares, &before, to), assets, Some(c.window), "repay didn't apply")?;
-        Prepared::new(ix, market.params, accounts, on.payer, expect)
+        let message = Message::Repay { params: market.params.clone(), shares, rb, window: c.window, funding, position };
+        let after = before.borrow_shares - shares;
+        let expect = Expect::new(&message, on, position, (Field::BorrowShares, &before, after), assets, Some(c.window), "repay didn't apply")?;
+        Prepared::new(message, market.params, tx, on.payer, expect)
     }
 
     /// Liquidates `position` in full if it is liquidatable now (see [`quote_liquidation`]); the
@@ -989,8 +959,8 @@ impl Client {
         let Some(before) = self.position(lending, position).await? else { return Ok(None) };
         let Some(q) = quote_liquidation(&market, &before, &feed, &on.claims, now_ms()?)? else { return Ok(None) };
         let (m, params) = (on.accounts(), &market.params);
-        self.market_programs(lending, params).await?;
-        let who = crate::Holder::Public(liquidator);
+        self.check_market_code(lending, params).await?;
+        let who = Holder::Public(liquidator);
         // What the liquidator pays from: its balance, or in a screened market its lots there.
         let held = async |c: &Self| -> Result<u128> {
             match params.pool {
@@ -1001,22 +971,14 @@ impl Client {
         let balance = held(self).await?;
         ensure!(balance >= q.liquidation.repaid_assets, "liquidator holds {balance}, needs {}", q.liquidation.repaid_assets);
         let (loan, coll) = (params.loan_asset, params.collateral_asset);
-        let mut accounts = vec![
-            sign(liquidator, money_shard(params, loan)),
-            read(m.market, lending),
-            read(position, lending),
-            read(params.oracle_feed, params.oracle_program),
-            read(m.loan_vault, loan),
-            read(m.collateral_vault, coll),
-        ];
-        accounts.extend(to.filter(|to| *to != liquidator).map(|to| read(to, money_shard(params, coll))));
-        if let Some(pool) = params.pool {
-            accounts.push(read(bosphorus_pool::config_id(&pool), pool));
-            accounts.push(read(bosphorus_pool::escrow_id(&pool, &loan), loan));
-            accounts.push(read(bosphorus_pool::escrow_id(&pool, &coll), coll));
-        }
+        let mut tx = Tx::root(who, lending);
+        tx.read(m.market, lending).read(position, lending);
+        tx.read(params.oracle_feed, params.oracle_program).program(params.oracle_program, ORACLE_ELF);
+        Self::pay_in(&mut tx, on, params, who, loan, loan_vault_seed(&on.market));
+        let to = Self::pay_out(&mut tx, on, params, Holder::Public(to.unwrap_or(liquidator)), coll, collateral_vault_seed(&on.market));
+        market_tx(&mut tx, lending, params);
         let funding = self.funding(params, who, loan, q.liquidation.repaid_assets).await?;
-        let ix = Instruction::Liquidate {
+        let message = Message::Liquidate {
             params: market.params.clone(),
             claimed: q.claimed,
             amount: q.amount,
@@ -1024,8 +986,10 @@ impl Client {
             rb: q.rb,
             window: q.window,
             funding,
+            position,
+            to,
         };
-        self.send_lending(lending, accounts, ix, on.payer).await?;
+        self.send_tx("lending.liquidate", &tx, message, on.payer).await?;
         // Not the position: its owner (or another liquidator) may have moved it since. Only the
         // liquidator can debit its own balance (or lots), so an exact drop means our tx applied.
         let after = held(self).await?;
@@ -1040,8 +1004,10 @@ impl Client {
         let recipient = self.lending_config(lending).await?.fee_recipient;
         let shares = market.state.pending_fee_shares;
         ensure!(shares > 0, "no pending fees (they accrue with interest when the market is touched)");
-        let accounts = vec![read(config_id(&lending), lending), read(on.accounts().market, lending), read(on.position_of(recipient), lending)];
-        self.send_lending(lending, accounts, Instruction::ClaimFees { params: market.params, recipient, shares }, on.payer).await?;
+        let mut tx = Tx::root_at(config_id(&lending), lending);
+        tx.read(on.accounts().market, lending).pda(lending, position_seed(&on.market, &recipient, &PUBLIC_SALT), lending);
+        tx.program(lending, LENDING_ELF);
+        self.send_tx("lending.claim_fees", &tx, Message::ClaimFees { params: market.params, recipient, shares }, on.payer).await?;
         let after = self.market(lending, &on.market).await?;
         ensure!(after.state.pending_fee_shares + shares == market.state.pending_fee_shares, "claim_fees didn't apply");
         Ok(shares)
@@ -1086,8 +1052,7 @@ pub fn quote_liquidation(market: &Market, position: &Position, feed: &Feed, cfg:
 }
 
 /// Finds lending markets and positions by scanning sequencer blocks (S6: private-tx events are
-/// dropped and there's no public indexer). Public txs name every lending shard they touch in
-/// their shard selectors; private txs in `public_actions` whose effects target lending's shard.
+/// dropped and there's no public indexer). Every tx declares the public lending actors it reaches.
 /// Each newly seen account is read once and classified.
 pub struct Scanner {
     pub lending: AccountId,
@@ -1130,8 +1095,8 @@ impl Scanner {
                 if self.seen.contains(&account) {
                     continue;
                 }
-                // An empty shard means that tx failed; look again if the account shows up later.
-                match client.lending_shard(account, self.lending).await? {
+                // An empty state means that tx failed; look again if the account shows up later.
+                match client.lending_state(account, self.lending).await? {
                     None => continue,
                     Some(Shard::Market(m)) => {
                         self.markets.insert(m.params.id());
@@ -1153,22 +1118,11 @@ impl Scanner {
     }
 }
 
-/// The accounts whose lending shard `tx` touches.
+/// The accounts whose lending actor state `tx` reaches: every lending actor it declares public.
 fn lending_accounts(tx: &LeeTransaction, lending: AccountId) -> Vec<AccountId> {
-    match tx {
-        LeeTransaction::Public(tx) => tx
-            .message
-            .shard_selectors
-            .iter()
-            .filter(|s| s.program_account_id == lending)
-            .map(|s| s.account_id)
-            .collect(),
-        LeeTransaction::PrivacyPreserving(tx) => tx
-            .message
-            .public_actions
-            .iter()
-            .filter(|a| a.effects.iter().any(|e| e.shard_program_account_id == lending))
-            .map(|a| a.account_id)
-            .collect(),
-    }
+    let context = match tx {
+        LeeTransaction::Public(tx) => &tx.message().public_context,
+        LeeTransaction::PrivacyPreserving(tx) => &tx.message().public_context,
+    };
+    context.actors.keys().filter(|a| a.program_account_id == lending).map(|a| a.account_id).collect()
 }

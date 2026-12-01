@@ -7,7 +7,6 @@ use bosphorus_client::{Client, Holder, lending::MarketId};
 use clap::Args;
 use common::{HashType, transaction::LeeTransaction};
 use lee::AccountId;
-use lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID;
 
 #[derive(Args)]
 pub struct TxReport {
@@ -32,25 +31,27 @@ pub struct TxReport {
     check: bool,
 }
 
-/// Pool effects (by the pool), then lending, token and native effects in that order.
-fn effect(data: &[u8], program: AccountId, shard_program: AccountId, pool: Option<AccountId>) -> String {
+/// A message to `program`: the pool's, lending's, or a token's (the native token's has the same
+/// layout).
+fn message(data: &[u8], program: AccountId, pool: Option<AccountId>) -> String {
     if Some(program) == pool
-        && let Ok(e) = borsh::from_slice::<bosphorus_pool::Effect>(data)
+        && let Ok(m) = borsh::from_slice::<bosphorus_pool::Message>(data)
     {
-        return format!("pool {e:?}");
+        return format!("pool {m:?}");
     }
-    if shard_program == NATIVE_TOKEN_PROGRAM_ID
-        && let Ok(e) = borsh::from_slice::<lee_core::native_token::Effect>(data)
+    let token = borsh::from_slice::<bosphorus_token::Message>(data).ok();
+    if program == lee::native_token::NATIVE_TOKEN_PROGRAM_ID
+        && let Some(m) = &token
     {
-        return format!("native {e:?}");
+        return format!("native {m:?}");
     }
-    if let Ok(e) = borsh::from_slice::<bosphorus_lending::Effect>(data) {
-        return format!("lending {e:?}");
+    // A short message can decode as both: name both.
+    match (borsh::from_slice::<bosphorus_lending::Message>(data).ok(), token) {
+        (Some(l), Some(t)) => format!("token {t:?} (or lending {l:?})"),
+        (Some(l), None) => format!("lending {l:?}"),
+        (None, Some(t)) => format!("token {t:?}"),
+        (None, None) => format!("{} undecoded bytes", data.len()),
     }
-    if let Ok(e) = borsh::from_slice::<bosphorus_token::Effect>(data) {
-        return format!("token {e:?}");
-    }
-    format!("{} undecoded bytes", data.len())
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -61,42 +62,48 @@ pub async fn tx_report(client: &Client, cmd: TxReport) -> Result<()> {
     let hash: HashType = cmd.tx.parse().map_err(|e| anyhow::anyhow!("bad tx hash: {e}"))?;
     let (tx, block) = client.wallet.get_transaction(hash).await?.context("tx not found")?;
     let bytes = borsh::to_vec(&tx)?;
-    match &tx {
+    let pool = cmd.pool.map(Holder::id);
+    let context = match &tx {
         LeeTransaction::Public(tx) => {
-            let m = &tx.message;
+            let m = tx.message();
             println!("tx {hash}: PUBLIC, block {block}, {} bytes", bytes.len());
-            println!("  program {}  signers {}  fee {:?}", m.program_account_id, m.nonces.len(), m.fee.is_some());
-            for s in &m.shard_selectors {
-                println!("  account {} (shard of {})", s.account_id, s.program_account_id);
-            }
-            match borsh::from_slice::<bosphorus_lending::Instruction>(&m.instruction_data) {
-                Ok(ix) => println!("  instruction {ix:?}"),
-                Err(_) => println!("  instruction: {} bytes", m.instruction_data.len()),
-            }
+            let root = &m.execution.root;
+            println!("  root {} (under {}): {}", root.to.account_id, root.to.program_account_id, message(&root.message, root.to.program_account_id, pool));
+            println!("  signers {}  fee {:?}", m.nonces.len(), m.fee.is_some());
+            &m.public_context
         }
         LeeTransaction::PrivacyPreserving(tx) => {
-            let m = &tx.message;
+            let m = tx.message();
             let message_len = borsh::to_vec(m)?.len();
             println!("tx {hash}: PRIVATE, block {block}, {} bytes ({message_len} message, {} proof and signatures)", bytes.len(), bytes.len() - message_len);
-            println!("  timestamp window {:?} (its start is the claimed t, ≈ when proving began)", m.timestamp_validity_window);
-            println!("  block window {:?}", m.block_validity_window);
-            println!("  public accounts: {}", m.public_actions.len());
-            for a in &m.public_actions {
-                println!("    {}", a.account_id);
-                for e in &a.effects {
-                    println!("      by {} on shard of {}: {}", e.program_account_id, e.shard_program_account_id, effect(&e.data, e.program_account_id, e.shard_program_account_id, cmd.pool.map(Holder::id)));
+            let e = &m.execution;
+            println!("  validity {:?} (the timestamp window's start is the claimed t, ≈ when proving began)", e.validity);
+            match &e.public_root {
+                Some(root) => println!("  public root {}: {}", root.to.account_id, message(&root.message, root.to.program_account_id, pool)),
+                None => println!("  private root"),
+            }
+            println!("  boundary: {} steps", e.boundary.len());
+            for step in &e.boundary {
+                match step {
+                    lee::BoundaryStep::PrivateToPublic(d) | lee::BoundaryStep::PublicToPrivate(d) => {
+                        let dir = if matches!(step, lee::BoundaryStep::PrivateToPublic(_)) { "→ public" } else { "→ private" };
+                        let to = d.envelope.to;
+                        println!("    {dir} {} (under {}) from {}: {}", to.account_id, to.program_account_id, d.envelope.from.account_id, message(&d.envelope.message, to.program_account_id, pool));
+                    }
+                    other => println!("    {other:?}"),
                 }
             }
-            println!("  private actions: {}", m.private_actions.len());
-            for p in &m.private_actions {
-                let e = &p.encrypted_post_state;
-                println!("    nullifier + commitment + {}-byte ciphertext, view tag {:?}", borsh::to_vec(&e.ciphertext)?.len(), e.view_tag);
-            }
+            println!("  private actions: {}  async messages: {}", e.private_actions.len(), e.async_messages.len());
             println!("  signer nonces: {}", m.nonces.len());
-            for c in &m.program_image_claims {
+            for c in &e.program_image_claims {
                 println!("  program claim {c:?}");
             }
+            &m.public_context
         }
+    };
+    println!("  public actors: {}", context.actors.len());
+    for (actor, authority) in &context.actors {
+        println!("    {} (under {}) {authority:?}", actor.account_id, actor.program_account_id);
     }
 
     let mut needles = vec![];
@@ -113,7 +120,7 @@ pub async fn tx_report(client: &Client, cmd: TxReport) -> Result<()> {
         needles.push(("position salt", client.owner(holder, &market, cmd.index)?.salt.to_vec()));
     }
     if let Some(Holder::Private(id)) = cmd.owner {
-        let keys = client.wallet.storage().key_chain().private_account(id).context("not in this wallet")?.key_chain;
+        let keys = &client.wallet.storage().key_chain().private_account(id).context("not in this wallet")?.key_chain;
         needles.push(("nullifier public key", keys.nullifier_public_key.0.to_vec()));
         needles.push(("viewing public key (first 32 bytes)", keys.viewing_public_key.to_bytes()[..32].to_vec()));
     }

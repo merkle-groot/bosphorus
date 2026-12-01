@@ -12,25 +12,23 @@ pub mod funds;
 pub mod lending;
 pub mod pool;
 pub mod proving;
+pub mod tx;
 
-use std::{borrow::Cow, collections::HashMap, fmt, str::FromStr};
+use std::{borrow::Cow, fmt, str::FromStr};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use borsh::BorshSerialize;
-use common::{HashType, transaction::LeeTransaction};
-use lee::{
-    AccountId, ProgramShardSelector, privacy_preserving_transaction::circuit::ProgramWithDependencies,
-    program::Program,
-};
+use common::{HashType, block::TransactionReceipt, transaction::LeeTransaction};
+use lee::{AccountId, Actor, privacy_preserving_transaction::circuit::ProgramCatalog, program::Program};
 use lee_core::program::{PROGRAM_LOADER_ACCOUNT_ID, ProgramHeader};
-use sequencer_service_rpc::RpcClient as _;
-use wallet::{
-    AccDecodeData, AccountIdentity, AccountMention, WalletCore, program_facades::program_loader::ProgramLoader,
-};
+use program_loader_core::LoaderActorState as _;
+use sequencer_service_rpc::{RpcClient as _, SequencerClient};
+use wallet::{WalletCore, program_facades::program_loader::ProgramLoader};
 
 pub use bosphorus_methods::{FAUCET_ELF, LENDING_ELF, ORACLE_ELF, POOL_ELF, TOKEN_ELF};
 pub use bosphorus_oracle::{Feed, U256};
 pub use bosphorus_token::Config as TokenConfig;
+pub use tx::Tx;
 
 /// Oracle publishes are stamped this far back, so a sequencer clock slightly behind ours still
 /// accepts the window (lending ops do the same with `ClaimConfig::lag_ms`).
@@ -56,9 +54,12 @@ impl std::error::Error for Rejected {}
 /// A wallet send error as `anyhow`, keeping a refusal recognisable ([`Rejected`]): any other
 /// failure after the tx was handed over (a timeout, a dropped connection) may still let it land.
 pub fn send_error(e: wallet::ExecutionFailureKind) -> anyhow::Error {
+    use wallet::ExecutionFailureKind as K;
     match e {
-        wallet::ExecutionFailureKind::SequencerClientError(sequencer_service_rpc::ClientError::Call(obj)) => anyhow::Error::new(Rejected(obj.message().to_owned())),
-        e => anyhow!("{e:?}"),
+        K::SequencerClientError(message) | K::PrivateFeeBelowHead(message) => anyhow::Error::new(Rejected(message)),
+        // Refused before sending: it can't land.
+        K::SimulatedRevert(reason) => anyhow::Error::new(Rejected(format!("it would revert: {reason}"))),
+        e => anyhow!("{e}"),
     }
 }
 
@@ -80,13 +81,8 @@ impl Holder {
         }
     }
 
-    /// Mention as a signer (owned public / owned private account).
-    pub(crate) fn signer(self, program: AccountId) -> AccountMention {
-        match self {
-            Self::Public(id) => AccountIdentity::Public(id),
-            Self::Private(id) => AccountIdentity::PrivateOwned(id),
-        }
-        .select_program_shard(program)
+    pub fn is_private(self) -> bool {
+        matches!(self, Self::Private(_))
     }
 }
 
@@ -113,12 +109,8 @@ impl fmt::Display for Holder {
     }
 }
 
-fn no_sign(id: AccountId, program: AccountId) -> AccountMention {
-    AccountIdentity::PublicNoSign(id).select_program_shard(program)
-}
-
 pub struct Client {
-    pub wallet: WalletCore,
+    pub wallet: WalletCore<SequencerClient>,
 }
 
 impl Client {
@@ -139,48 +131,78 @@ impl Client {
             gas_limit: Some(APP_GAS_LIMIT),
             ..Default::default()
         });
-        Ok(Self { wallet: WalletCore::new_update_chain(config_path, home.join("storage.json"), overrides)? })
+        Ok(Self { wallet: WalletCore::new_update_chain(config_path, home.join("storage.json"), overrides, funds::PASSWORD)? })
     }
 
-    /// `label` names the op in the `[measure]` line.
-    async fn send_public(
-        &self,
-        label: &str,
-        program: AccountId,
-        accounts: Vec<AccountMention>,
-        instruction: impl BorshSerialize,
-        payer: Option<AccountId>,
-    ) -> Result<HashType> {
-        let data = Program::serialize_instruction(instruction)?;
-        let signer = accounts.iter().find_map(|m| match m.identity {
-            AccountIdentity::Public(id) => Some(id),
-            _ => None,
-        });
-        if let Some(payer) = payer.or(signer) {
-            self.check_payer(payer).await?;
+    /// The programs `tx` reaches, each checked to run the bytecode this client proves it with
+    /// (a private tx must be proven with exactly the deployed code).
+    pub(crate) async fn catalog(&self, tx: &Tx) -> Result<ProgramCatalog> {
+        let mut catalog = vec![];
+        for (id, elf) in &tx.programs {
+            catalog.push((*id, self.checked(*id, elf).await?));
         }
-        let balance_before = match payer {
-            Some(payer) => Some(self.native_balance(payer).await?),
-            None => None,
-        };
-        let submitted = now_ms()?;
-        let hash = self
+        Ok(catalog.into_iter().collect())
+    }
+
+    async fn checked(&self, id: AccountId, elf: &'static [u8]) -> Result<Program> {
+        let program = Program::new(Cow::Borrowed(elf))?;
+        ensure!(self.header(id).await?.image_id == program.id(), "{id} runs different bytecode than this client's build");
+        Ok(program)
+    }
+
+    /// Sends `tx` with `message` to its root and returns once it is handed over: a public tx paid
+    /// by `payer` (default: the first funded signer), or a private one proven here. A private tx's
+    /// fee is paid inside the proof by one of its private accounts that holds native LEZ, else by
+    /// its best-funded public signer: `payer`, if given, co-signs for that (publicly linked to the
+    /// tx). Returns the hash and, for a private tx, the proving time.
+    pub async fn submit<M: BorshSerialize>(&self, tx: &Tx, message: M, payer: Option<AccountId>) -> Result<(HashType, Option<u64>)> {
+        let data = Tx::serialize(message)?;
+        if !tx.is_private() {
+            if let Some(payer) = payer {
+                self.check_payer(payer).await?;
+            }
+            let hash = self.wallet.send_pub_tx_paid_by(tx.mentions.clone(), tx.root, data, payer).await.map_err(send_error)?;
+            return Ok((hash, None));
+        }
+        let catalog = self.catalog(tx).await?;
+        let mut mentions = tx.mentions.clone();
+        if let Some(payer) = payer {
+            mentions.push(wallet::AccountIdentity::Public(payer).balance());
+        }
+        let started = now_ms()?;
+        let (hash, _) = self
             .wallet
-            .send_pub_tx_paid_by(accounts, data, program, payer)
+            .send_privacy_preserving_tx(mentions, tx.root, data, &catalog)
             .await
             .map_err(send_error)?;
-        let (_, block) = self.wallet.poll_transaction(hash).await?;
+        let proving = now_ms()? - started;
+        eprintln!("private tx {hash} proved and sent in {:.1} s", proving as f64 / 1000.0);
+        Ok((hash, Some(proving)))
+    }
+
+    /// Waits for `hash` and checks its receipt: a tx that reverted is included and pays, but
+    /// changed nothing. Returns the block it landed in and its receipt.
+    pub async fn land_tx(&self, hash: HashType) -> Result<(LeeTransaction, u64, TransactionReceipt)> {
+        let (tx, block) = self.wallet.poll_transaction(hash).await.context("tx not included")?;
         eprintln!("tx {hash} included in block {block}");
-        let fee = match (payer, balance_before) {
-            (Some(payer), Some(before)) => Some(before.saturating_sub(self.native_balance(payer).await?)),
-            _ => None,
-        };
-        self.measure(label, "public", hash, submitted, None, block, fee).await;
+        let receipt = self.wallet.client_owned().get_transaction_receipt(hash).await?.unwrap_or(TransactionReceipt::EXEMPT);
+        ensure!(receipt.success, "tx {hash} reverted in block {block} (it paid its fee, and changed nothing)");
+        Ok((tx, block, receipt))
+    }
+
+    /// [`Self::submit`], then waits for it, checks it applied and logs the `[measure]` line.
+    /// `label` names the op there.
+    pub(crate) async fn send_tx<M: BorshSerialize>(&self, label: &str, tx: &Tx, message: M, payer: Option<AccountId>) -> Result<HashType> {
+        let submitted = now_ms()?;
+        let (hash, proving) = self.submit(tx, message, payer).await?;
+        let (_, block, receipt) = self.land_tx(hash).await?;
+        let kind = if proving.is_some() { "private" } else { "public" };
+        self.measure(label, kind, hash, submitted, proving, block, Some(receipt.fee.fee_base + u128::from(receipt.fee.tip))).await;
         Ok(hash)
     }
 
     pub async fn native_balance(&self, account: AccountId) -> Result<u128> {
-        Ok(self.wallet.client_owned().get_account_balance(account).await?)
+        Ok(self.wallet.get_account_balance(account).await?)
     }
 
     /// The `[measure]` line: `key=value` pairs, one tx per line (`scripts/measure-summary.sh`).
@@ -212,8 +234,8 @@ impl Client {
     // ---- programs -------------------------------------------------------------------------
 
     pub async fn header(&self, program: AccountId) -> Result<ProgramHeader> {
-        let account = self.wallet.get_account_view(ProgramShardSelector::new(program, PROGRAM_LOADER_ACCOUNT_ID)).await?;
-        ProgramHeader::from_bytes(account.data.shard(PROGRAM_LOADER_ACCOUNT_ID))
+        let account = self.wallet.get_account_view(Actor::new(program, PROGRAM_LOADER_ACCOUNT_ID)).await?.unwrap_or_default();
+        ProgramHeader::from_loader_actor_state(account.data.actor_state(PROGRAM_LOADER_ACCOUNT_ID))
             .with_context(|| format!("{program} holds no program header"))
     }
 
@@ -236,19 +258,15 @@ impl Client {
     /// A new instance of `of`'s bytecode: one `CreateHeader` on its segments (S5).
     pub async fn instance(&mut self, of: AccountId, payer: AccountId) -> Result<AccountId> {
         let first = self.header(of).await?.program_first_segment;
-        let loader = ProgramLoader(&self.wallet);
-        let chain = loader.resolve_chain(first).await?;
         let header = self.wallet.create_new_account_public(None).0;
         self.wallet.store_persistent_data()?;
-        let before = self.native_balance(payer).await?;
         let submitted = now_ms()?;
         let hash = ProgramLoader(&self.wallet)
-            .create_header(header, first, &chain, true, Some(payer))
+            .create_header(header, first, true, Some(payer))
             .await
             .map_err(|e| anyhow!("{e:?}"))?;
-        let (_, block) = self.wallet.poll_transaction(hash).await?;
-        let fee = before.saturating_sub(self.native_balance(payer).await?);
-        self.measure("loader.create_header", "public", hash, submitted, None, block, Some(fee)).await;
+        let (_, block, receipt) = self.land_tx(hash).await?;
+        self.measure("loader.create_header", "public", hash, submitted, None, block, Some(receipt.fee.fee_base)).await;
         ensure!(self.header(header).await.is_ok(), "header {header} wasn't created");
         Ok(header)
     }
@@ -270,12 +288,7 @@ impl Client {
         while start <= to {
             let end = (start + 99).min(to);
             for block in rpc.get_block_range(start, end).await? {
-                let private = block
-                    .body
-                    .transactions
-                    .iter()
-                    .filter(|tx| matches!(tx, LeeTransaction::PrivacyPreserving(_)))
-                    .count();
+                let private = block.body.transactions.iter().filter(|tx| matches!(tx, LeeTransaction::PrivacyPreserving(_))).count();
                 out.push(BlockInfo {
                     id: block.header.block_id,
                     timestamp_ms: block.header.timestamp,
@@ -293,46 +306,19 @@ impl Client {
     }
 
     /// Errors unless the program at `id` runs `elf` (programs are immutable, so an instance
-    /// deployed by an older build rejects newer instructions).
+    /// deployed by an older build rejects newer messages).
     pub async fn check_program(&self, id: AccountId, elf: &'static [u8]) -> Result<()> {
-        self.program(id, elf).await.map(drop)
-    }
-
-    /// The program at `id`, checked against the bytecode we hold, for private txs.
-    async fn program(&self, id: AccountId, elf: &'static [u8]) -> Result<ProgramWithDependencies> {
-        self.program_with(id, elf, &[]).await
-    }
-
-    /// The program at `id` plus every program it may chain-call (`deps`: instance, bytecode), each
-    /// checked against the chain. A private tx proves all of them.
-    pub(crate) async fn program_with(
-        &self,
-        id: AccountId,
-        elf: &'static [u8],
-        deps: &[(AccountId, &'static [u8])],
-    ) -> Result<ProgramWithDependencies> {
-        let checked = async |id: AccountId, elf: &'static [u8]| -> Result<Program> {
-            let program = Program::new(Cow::Borrowed(elf))?;
-            ensure!(
-                self.header(id).await?.image_id == program.id(),
-                "{id} runs different bytecode than this client's build"
-            );
-            Ok(program)
-        };
-        let mut programs = HashMap::new();
-        for (dep, dep_elf) in deps {
-            programs.insert(*dep, checked(*dep, dep_elf).await?);
-        }
-        Ok(ProgramWithDependencies::new(checked(id, elf).await?, id, programs))
+        self.checked(id, elf).await.map(drop)
     }
 
     // ---- token ----------------------------------------------------------------------------
 
     /// `Init`, signed by the token's own header key (held by this wallet if it deployed it).
     pub async fn token_init(&self, token: AccountId, mint_authority: AccountId, decimals: u8, payer: AccountId) -> Result<()> {
-        let accounts = vec![Holder::Public(token).signer(token), no_sign(bosphorus_token::config_id(&token), token)];
-        let ix = bosphorus_token::Instruction::Init { mint_authority, decimals };
-        self.send_public("token.init", token, accounts, ix, Some(payer)).await?;
+        let mut tx = Tx::root(Holder::Public(token), token);
+        tx.pda(token, bosphorus_token::config_seed(), token);
+        let message = bosphorus_token::Message::Init { mint_authority, decimals };
+        self.send_tx("token.init", &tx, message, Some(payer)).await?;
         let config = self.token_config(token).await?;
         ensure!(config.mint_authority == mint_authority && config.decimals == decimals, "init didn't apply: {config:?}");
         Ok(())
@@ -340,71 +326,68 @@ impl Client {
 
     pub async fn token_mint(&self, token: AccountId, authority: AccountId, to: AccountId, amount: u128, payer: Option<AccountId>) -> Result<()> {
         let before = self.token_balance(token, Holder::Public(to)).await?;
-        let accounts = vec![
-            Holder::Public(authority).signer(token),
-            no_sign(bosphorus_token::config_id(&token), token),
-            no_sign(to, token),
-        ];
-        self.send_public("token.mint", token, accounts, bosphorus_token::Instruction::Mint { amount }, payer).await?;
+        let mut tx = Tx::root(Holder::Public(authority), token);
+        tx.read(bosphorus_token::config_id(&token), token).read(to, token);
+        self.send_tx("token.mint", &tx, bosphorus_token::Message::Mint { to, amount }, payer).await?;
         let after = self.token_balance(token, Holder::Public(to)).await?;
         ensure!(after == before + amount, "mint didn't apply: balance {before} → {after}");
         Ok(())
     }
 
+    /// A transfer of `token` (or native LEZ, `NATIVE_TOKEN_PROGRAM_ID`) from `from` to `to`, built
+    /// but not sent: `(tx, message)`. A private `to` is paid at a blinded address.
+    pub fn transfer_tx(token: AccountId, from: Holder, to: Holder, amount: u128) -> (Tx, bosphorus_token::Message) {
+        let mut tx = Tx::root(from, token);
+        let to = tx.pay_to(to, token);
+        tx.program(token, TOKEN_ELF);
+        (tx, bosphorus_token::Message::Transfer { to, amount })
+    }
+
     pub async fn token_transfer(&self, token: AccountId, from: AccountId, to: AccountId, amount: u128, payer: Option<AccountId>) -> Result<HashType> {
         let before = self.token_balance(token, Holder::Public(to)).await?;
-        let accounts = vec![Holder::Public(from).signer(token), no_sign(to, token)];
-        let hash = self.send_public("token.transfer", token, accounts, bosphorus_token::Instruction::Transfer { amount }, payer).await?;
+        let (tx, message) = Self::transfer_tx(token, Holder::Public(from), Holder::Public(to), amount);
+        let hash = self.send_tx("token.transfer", &tx, message, payer).await?;
         let after = self.token_balance(token, Holder::Public(to)).await?;
         ensure!(after == before + amount, "transfer didn't apply: recipient {before} → {after}");
         Ok(hash)
     }
 
-    /// Public → private transfer of a custom token, as a privacy-preserving tx (fee-exempt today).
-    /// `to` must be a private account in this wallet.
-    pub async fn token_shield(&mut self, token: AccountId, from: AccountId, to: AccountId, amount: u128) -> Result<HashType> {
-        let program = self.program(token, TOKEN_ELF).await?;
-        let accounts = vec![Holder::Public(from).signer(token), Holder::Private(to).signer(token)];
-        let data = Program::serialize_instruction(bosphorus_token::Instruction::Transfer { amount })?;
-        let started = now_ms()?;
-        let (hash, secrets) = self
-            .wallet
-            .send_privacy_preserving_tx(accounts, data, &program)
-            .await
-            .map_err(send_error)?;
-        let submitted = now_ms()?;
-        let (tx, block) = self.wallet.poll_transaction(hash).await?;
-        eprintln!("tx {hash} included in block {block}");
-        self.measure("token.shield", "private", hash, submitted, Some(submitted - started), block, None).await;
-        let LeeTransaction::PrivacyPreserving(tx) = tx else { bail!("expected a private tx") };
-        let secret = secrets.into_iter().next().context("no shared secret for the recipient")?;
-        self.wallet.decode_insert_privacy_preserving_transaction_results(&tx, &[AccDecodeData::Decode(secret, to)])?;
-        self.wallet.store_persistent_data()?;
+    /// Public → private transfer of a custom token, as a privacy-preserving tx. `to` must be a
+    /// private account in this wallet.
+    pub async fn token_shield(&mut self, token: AccountId, from: AccountId, to: AccountId, amount: u128, payer: Option<AccountId>) -> Result<HashType> {
+        let (tx, message) = Self::transfer_tx(token, Holder::Public(from), Holder::Private(to), amount);
+        let hash = self.send_tx("token.shield", &tx, message, payer).await?;
+        self.sync().await?;
         Ok(hash)
+    }
+
+    /// `program`'s actor state on `holder`: public from the sequencer, private from the wallet's
+    /// copy (as of its last sync).
+    pub async fn actor_state(&self, holder: Holder, program: AccountId) -> Result<Vec<u8>> {
+        let account = match holder {
+            Holder::Public(id) => self.wallet.get_account_view(Actor::new(id, program)).await?.unwrap_or_default(),
+            Holder::Private(id) => self.wallet.get_account_private(id).unwrap_or_default(),
+        };
+        Ok(account.data.actor_state(program).to_vec())
     }
 
     /// Public balances come from the sequencer; private ones from the wallet's decoded notes.
     pub async fn token_balance(&self, token: AccountId, holder: Holder) -> Result<u128> {
-        let account = match holder {
-            Holder::Public(id) => self.wallet.get_account_view(ProgramShardSelector::new(id, token)).await?,
-            Holder::Private(id) => self.wallet.get_account_private(id).unwrap_or_default(),
-        };
-        bosphorus_token::decode_balance(account.data.shard(token)).map_err(|e| anyhow!("{e}"))
+        bosphorus_token::decode_balance(&self.actor_state(holder, token).await?).map_err(|e| anyhow!("{e}"))
     }
 
     pub async fn token_config(&self, token: AccountId) -> Result<TokenConfig> {
-        let config = bosphorus_token::config_id(&token);
-        let account = self.wallet.get_account_view(ProgramShardSelector::new(config, token)).await?;
-        borsh::from_slice(account.data.shard(token)).with_context(|| format!("token {token} isn't initialised"))
+        let state = self.actor_state(Holder::Public(bosphorus_token::config_id(&token)), token).await?;
+        borsh::from_slice(&state).with_context(|| format!("token {token} isn't initialised"))
     }
 
     // ---- oracle ---------------------------------------------------------------------------
 
     pub async fn feed_create(&self, oracle: AccountId, publisher: AccountId, name: &str, payer: Option<AccountId>) -> Result<AccountId> {
         let feed = bosphorus_oracle::feed_id(&oracle, &publisher, name);
-        let accounts = vec![Holder::Public(publisher).signer(oracle), no_sign(feed, oracle)];
-        let ix = bosphorus_oracle::Instruction::CreateFeed { name: name.into() };
-        self.send_public("oracle.create_feed", oracle, accounts, ix, payer).await?;
+        let mut tx = Tx::root(Holder::Public(publisher), oracle);
+        tx.pda(oracle, bosphorus_oracle::feed_seed(&publisher, name), oracle);
+        self.send_tx("oracle.create_feed", &tx, bosphorus_oracle::Message::CreateFeed { name: name.into() }, payer).await?;
         self.feed(feed, oracle).await?;
         Ok(feed)
     }
@@ -414,17 +397,17 @@ impl Client {
     pub async fn feed_publish(&self, oracle: AccountId, publisher: AccountId, name: &str, price: U256, payer: Option<AccountId>) -> Result<Feed> {
         let feed = bosphorus_oracle::feed_id(&oracle, &publisher, name);
         let timestamp = now_ms()?.saturating_sub(PUBLISH_LAG_MS);
-        let accounts = vec![Holder::Public(publisher).signer(oracle), no_sign(feed, oracle)];
-        let ix = bosphorus_oracle::Instruction::Publish { price, timestamp };
-        self.send_public("oracle.publish", oracle, accounts, ix, payer).await?;
+        let mut tx = Tx::root_at(feed, oracle);
+        tx.sign(Holder::Public(publisher), oracle);
+        self.send_tx("oracle.publish", &tx, bosphorus_oracle::Message::Publish { price, timestamp }, payer).await?;
         let read = self.feed(feed, oracle).await?;
         ensure!(read.updated_at == timestamp && read.price == price, "publish didn't apply: {read:?}");
         Ok(read)
     }
 
     pub async fn feed(&self, feed: AccountId, oracle: AccountId) -> Result<Feed> {
-        let account = self.wallet.get_account_view(ProgramShardSelector::new(feed, oracle)).await?;
-        borsh::from_slice(account.data.shard(oracle)).with_context(|| format!("no feed at {feed}"))
+        let state = self.actor_state(Holder::Public(feed), oracle).await?;
+        borsh::from_slice(&state).with_context(|| format!("no feed at {feed}"))
     }
 }
 

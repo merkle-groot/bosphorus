@@ -12,9 +12,9 @@ cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null
 source .localnet/phase1.env
 
-W=${WALLET:-$HOME/Work/logos-execution-zone/target/release/wallet}
+W=${WALLET:-$HOME/Work/lez-v0.4.1/target/release/wallet}
 BOS=${BOS:-target/release/bos}
-export RISC0_DEV_MODE=1 SUPPRESS_VERBOSE_PRINTS=1
+export RISC0_DEV_MODE=1 SUPPRESS_VERBOSE_PRINTS=1 LEE_WALLET_PASSWORD=
 export LEE_WALLET_HOME_DIR=$PWD/.localnet/e2e-wallet
 PAYER=$PUBLISHER # genesis account: mint authority, publisher, deployer, admin, fee payer
 
@@ -31,7 +31,8 @@ LENDING=$(bos lending deploy --payer $PAYER)
 bos lending init --lending "$LENDING" --admin $PAYER --fee-recipient $PAYER --payer $PAYER > /dev/null
 bos lending enable-lltv --lending "$LENDING" --admin $PAYER --lltv 80% > /dev/null
 bos lending enable-irm --lending "$LENDING" --admin $PAYER "${IRM[@]}" > /dev/null
-bos lending enable-asset --lending "$LENDING" --admin $PAYER --of "$TKA" > /dev/null # token bytecode (TKA and TKB share it)
+bos lending enable-asset --lending "$LENDING" --admin $PAYER --of "$TKA" > /dev/null
+bos lending enable-asset --lending "$LENDING" --admin $PAYER --of "$TKB" > /dev/null
 echo "lending $LENDING" >&2
 
 step "create market: TKB loan, TKA collateral, TKA/TKB feed"

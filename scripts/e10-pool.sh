@@ -52,6 +52,10 @@ DENIED=$(new_account public Public)
 HOLDER=$(new_account private Private)
 RECIPIENT=$(new_account public Public)
 "$W" auth-transfer send --from "$PAYER" --to "$DEPOSITOR" --amount 30000000 < /dev/null > /dev/null
+# Every tx pays a fee on LEZ v0.4: the denied depositor for its deposit, the holder (privately,
+# inside the proof) for its withdrawals and ragequits.
+"$W" auth-transfer send --from "$PAYER" --to "$DENIED" --amount 10000000 < /dev/null > /dev/null
+"$W" auth-transfer send --from "$PAYER" --to "$HOLDER" --amount 1000000000 < /dev/null > /dev/null
 bos token mint --token "$TKB" --authority "$PAYER" --to "$DEPOSITOR" --amount 5000000000 --payer "$PAYER" > /dev/null
 bos token mint --token "$TKB" --authority "$PAYER" --to "$DENIED" --amount 1000000000 --payer "$PAYER" > /dev/null
 

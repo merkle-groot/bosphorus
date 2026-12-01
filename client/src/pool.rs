@@ -6,14 +6,16 @@
 //! caller waits for it and calls [`Client::finish_transfer`] (or [`Client::land`] does both).
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use bosphorus_pool::{Removal, Shard, Spend, approved_id, config_id, decode_lots, deposit_label, escrow_id, record_id, sha256};
+use bosphorus_pool::{
+    Message, Removal, Shard, Spend, approved_id, approved_seed, config_id, config_seed, decode_lots, deposit_label, escrow_seed,
+    record_id, record_seed, sha256,
+};
 use common::{HashType, transaction::LeeTransaction};
-use lee::{AccountId, ProgramShardSelector, native_token::NATIVE_TOKEN_PROGRAM_ID, program::Program};
+use lee::{AccountId, Actor, Authority};
 use sequencer_service_rpc::RpcClient as _;
 use sha2::{Digest as _, Sha256};
-use wallet::{AccountIdentity, AccountMention};
 
-use crate::{Client, Holder, POOL_ELF, TOKEN_ELF, funds::TransferSent, no_sign, now_ms, send_error};
+use crate::{Client, Holder, POOL_ELF, TOKEN_ELF, Tx, funds::TransferSent, now_ms};
 
 pub use bosphorus_pool::{
     Admission, Approved, Config as PoolConfig, DepositRecord, Label, Lot, Lots, MAX_APPROVE, MAX_REMOVE, MAX_SPENDS, market_label,
@@ -81,34 +83,15 @@ pub fn select_spends(lots: &Lots, set: &Approved, asset: AccountId, amount: u128
     Ok(spends)
 }
 
-/// The private accounts among `mentions`, once each, in order: one shared secret each.
-fn private_ids(mentions: &[AccountMention]) -> Vec<AccountId> {
-    let mut ids = vec![];
-    for m in mentions {
-        if let AccountIdentity::PrivateOwned(id) = m.identity
-            && !ids.contains(&id)
-        {
-            ids.push(id);
-        }
-    }
-    ids
-}
-
-/// An asset's program: the native token is built in, every other asset is our token.
-fn deps(asset: AccountId) -> Vec<(AccountId, &'static [u8])> {
-    if asset == NATIVE_TOKEN_PROGRAM_ID { vec![] } else { vec![(asset, TOKEN_ELF)] }
-}
-
 impl Client {
     // ---- reads ----------------------------------------------------------------------------
 
     async fn pool_shard(&self, pool: AccountId, account: AccountId) -> Result<Option<Shard>> {
-        let view = self.wallet.get_account_view(ProgramShardSelector::new(account, pool)).await?;
-        let data = view.data.shard(pool);
+        let data = self.actor_state(Holder::Public(account), pool).await?;
         if data.is_empty() {
             return Ok(None);
         }
-        Ok(Some(borsh::from_slice(data).with_context(|| format!("{account} isn't a pool account"))?))
+        Ok(Some(borsh::from_slice(&data).with_context(|| format!("{account} isn't a pool account"))?))
     }
 
     pub async fn pool_config(&self, pool: AccountId) -> Result<PoolConfig> {
@@ -137,7 +120,7 @@ impl Client {
     /// A private holder's lots, from the wallet's copy (as of the last sync).
     pub fn pool_lots(&self, pool: AccountId, holder: AccountId) -> Result<Lots> {
         let account = self.wallet.get_account_private(holder).unwrap_or_default();
-        decode_lots(account.data.shard(pool)).map_err(|e| anyhow!(e))
+        decode_lots(account.data.actor_state(pool)).map_err(|e| anyhow!(e))
     }
 
     /// Any holder's lots: a private one's from the wallet's copy, a public one's from the chain.
@@ -175,8 +158,9 @@ impl Client {
 
     /// `Init`, signed by the pool's own header key (held by this wallet if it deployed it).
     pub async fn pool_init(&self, pool: AccountId, asp: AccountId, payer: AccountId) -> Result<()> {
-        let accounts = vec![Holder::Public(pool).signer(pool), no_sign(config_id(&pool), pool), no_sign(approved_id(&pool), pool)];
-        self.send_public("pool.init", pool, accounts, bosphorus_pool::Instruction::Init { asp }, Some(payer)).await?;
+        let mut tx = Tx::root(Holder::Public(pool), pool);
+        tx.pda(pool, config_seed(), pool).pda(pool, approved_seed(), pool).program(pool, POOL_ELF);
+        self.send_tx("pool.init", &tx, Message::Init { asp }, Some(payer)).await?;
         ensure!(self.pool_config(pool).await?.asp == asp, "init didn't apply");
         Ok(())
     }
@@ -187,7 +171,7 @@ impl Client {
         let mut set = self.pool_approved(pool).await?;
         for chunk in labels.chunks(MAX_APPROVE) {
             set.approve(sha256, chunk).map_err(|e| anyhow!("{e}"))?;
-            self.pool_set(pool, asp, bosphorus_pool::Instruction::Approve { labels: chunk.to_vec(), root: set.root }, payer).await?;
+            self.pool_set(pool, asp, Message::Approve { labels: chunk.to_vec(), root: set.root }, payer).await?;
         }
         Ok(())
     }
@@ -203,46 +187,37 @@ impl Client {
                 set.remove(sha256, &removal).map_err(|e| anyhow!("{e}"))?;
                 removals.push(removal);
             }
-            self.pool_set(pool, asp, bosphorus_pool::Instruction::Remove { removals, root: set.root }, payer).await?;
+            self.pool_set(pool, asp, Message::Remove { removals, root: set.root }, payer).await?;
         }
         Ok(())
     }
 
     /// Lets a lending instance pay screened markets' outflows into market lots (or stops it).
     pub async fn pool_set_market(&self, pool: AccountId, asp: AccountId, lending: AccountId, registered: bool, payer: Option<AccountId>) -> Result<HashType> {
-        let accounts = vec![Holder::Public(asp).signer(pool), no_sign(config_id(&pool), pool)];
-        let ix = bosphorus_pool::Instruction::SetMarket { lending, registered };
-        let hash = self.send_public("pool.set_market", pool, accounts, ix, payer).await?;
+        let mut tx = Tx::root_at(config_id(&pool), pool);
+        tx.sign(Holder::Public(asp), pool).program(pool, POOL_ELF);
+        let hash = self.send_tx("pool.set_market", &tx, Message::SetMarket { lending, registered }, payer).await?;
         ensure!(self.pool_config(pool).await?.markets.contains(&lending) == registered, "set_market didn't apply");
         Ok(hash)
     }
 
-    async fn pool_set(&self, pool: AccountId, asp: AccountId, ix: bosphorus_pool::Instruction, payer: Option<AccountId>) -> Result<HashType> {
-        let (bosphorus_pool::Instruction::Approve { root, .. } | bosphorus_pool::Instruction::Remove { root, .. }) = ix else {
-            bail!("not an ASP instruction")
-        };
-        let accounts = vec![Holder::Public(asp).signer(pool), no_sign(config_id(&pool), pool), no_sign(approved_id(&pool), pool)];
-        let hash = self.send_public(&format!("pool.{}", ix.name()), pool, accounts, ix, payer).await?;
+    async fn pool_set(&self, pool: AccountId, asp: AccountId, message: Message, payer: Option<AccountId>) -> Result<HashType> {
+        let (Message::Approve { root, .. } | Message::Remove { root, .. }) = message else { bail!("not an ASP message") };
+        let mut tx = Tx::root_at(config_id(&pool), pool);
+        tx.sign(Holder::Public(asp), pool).read(approved_id(&pool), pool).program(pool, POOL_ELF);
+        let hash = self.send_tx(&format!("pool.{}", message.name()), &tx, message, payer).await?;
         ensure!(self.pool_config(pool).await?.roots.last() == Some(&root), "the ASP's update didn't apply (another update raced it?)");
         Ok(hash)
     }
 
     // ---- holders --------------------------------------------------------------------------
 
-    /// Proves and sends a pool tx whose private accounts are all this wallet's.
-    async fn send_pool(&self, pool: AccountId, asset: AccountId, mentions: Vec<AccountMention>, ix: bosphorus_pool::Instruction) -> Result<TransferSent> {
-        let program = self.program_with(pool, POOL_ELF, &deps(asset)).await?;
-        let private = private_ids(&mentions);
-        let label = match ix {
-            bosphorus_pool::Instruction::Deposit { .. } => "pool.deposit",
-            bosphorus_pool::Instruction::Withdraw { .. } => "pool.withdraw",
-            _ => "pool.ragequit",
-        };
-        let data = Program::serialize_instruction(ix)?;
+    /// Proves and sends a pool tx (or sends a public one).
+    async fn send_pool(&self, label: &'static str, mut tx: Tx, pool: AccountId, asset: AccountId, message: Message) -> Result<TransferSent> {
+        tx.program(pool, POOL_ELF).program(asset, TOKEN_ELF);
         let started_ms = now_ms()?;
-        let (hash, secrets) = self.wallet.send_privacy_preserving_tx(mentions, data, &program).await.map_err(send_error)?;
-        ensure!(secrets.len() == private.len(), "{} shared secrets for {} private accounts", secrets.len(), private.len());
-        Ok(TransferSent { hash, decode: secrets.into_iter().zip(private).collect(), label, started_ms, submitted_ms: now_ms()? })
+        let (hash, proving_ms) = self.submit(&tx, message, None).await?;
+        Ok(TransferSent { hash, private: tx.private(), label, started_ms, submitted_ms: now_ms()?, proving_ms })
     }
 
     fn owned_private(&self, id: AccountId) -> Result<()> {
@@ -251,7 +226,8 @@ impl Client {
     }
 
     /// A screened shield: `amount` of `asset` (a token, or the native token) from a public account
-    /// into a lot on one of this wallet's private accounts. Returns the deposit's label.
+    /// into a lot on one of this wallet's private accounts, at its blinded address. Returns the
+    /// deposit's label.
     pub async fn send_pool_deposit(&self, pool: AccountId, asset: AccountId, from: Holder, to: Holder, amount: u128) -> Result<(TransferSent, Label)> {
         let Holder::Public(depositor) = from else {
             bail!("a deposit from a private account can't be screened: the ASP admits only a public debit (E10); deposit from a public account")
@@ -259,19 +235,16 @@ impl Client {
         let Holder::Private(holder) = to else { bail!("the lot goes to a private account (a public one would show its label when withdrawn)") };
         self.owned_private(holder)?;
         ensure!(amount > 0, "zero amount");
-        let have = if asset == NATIVE_TOKEN_PROGRAM_ID { self.native(from).await? } else { self.token_balance(asset, from).await? };
+        let have = self.token_balance(asset, from).await?;
         ensure!(have >= amount, "{from} holds {have}, less than {amount}");
         // Labels are public; the nonce only has to be unique for this depositor.
         let nonce: [u8; 32] = Sha256::digest([&now_ms()?.to_le_bytes()[..], holder.as_ref(), &amount.to_le_bytes()].concat()).into();
         let label = deposit_label(&pool, &asset, &depositor, &nonce);
-        let mentions = vec![
-            Holder::Public(depositor).signer(asset),
-            no_sign(record_id(&pool, &label), pool),
-            Holder::Private(holder).signer(pool),
-            no_sign(escrow_id(&pool, &asset), asset),
-        ];
-        let ix = bosphorus_pool::Instruction::Deposit { asset, amount, nonce };
-        Ok((self.send_pool(pool, asset, mentions, ix).await?, label))
+        let mut tx = Tx::root(from, pool);
+        tx.pda(pool, record_seed(&label), pool).sign(from, asset).pda(pool, escrow_seed(&asset), asset);
+        let holder = tx.pay_to(to, pool);
+        let message = Message::Deposit { asset, amount, nonce, holder };
+        Ok((self.send_pool("pool.deposit", tx, pool, asset, message).await?, label))
     }
 
     /// Withdraws `amount` of `asset` from the holder's approved lots, largest first, to `to` (a
@@ -286,12 +259,10 @@ impl Client {
         let current = set.root;
         ensure!(self.pool_config(pool).await?.roots.contains(&current), "the approved list changed while it was read: try again");
         let spends = select_spends(&self.pool_lots(pool, holder)?, &set, asset, amount).with_context(|| format!("Private/{holder}"))?;
-        let to_mention = match to {
-            Holder::Public(t) => no_sign(t, asset),
-            Holder::Private(_) => to.signer(asset),
-        };
-        let mentions = vec![Holder::Private(holder).signer(pool), no_sign(config_id(&pool), pool), no_sign(escrow_id(&pool, &asset), asset), to_mention];
-        self.send_pool(pool, asset, mentions, bosphorus_pool::Instruction::Withdraw { asset, spends, root: current }).await
+        let mut tx = Tx::root(Holder::Private(holder), pool);
+        tx.read(config_id(&pool), pool).pda(pool, escrow_seed(&asset), asset);
+        let to = tx.pay_to(to, asset);
+        self.send_pool("pool.withdraw", tx, pool, asset, Message::Withdraw { asset, spends, root: current, to }).await
     }
 
     /// Takes a lot back to its depositor (whose key this wallet must hold): all that is left,
@@ -305,16 +276,21 @@ impl Client {
         let depositor = if self.wallet.resolve_private_account(record.depositor).is_some() {
             Holder::Private(record.depositor)
         } else {
-            ensure!(self.wallet.get_account_public_signing_key(record.depositor).is_some(), "the depositor {} isn't an account of this wallet", record.depositor);
+            ensure!(
+                self.wallet.storage().key_chain().pub_account_secret(record.depositor).is_some(),
+                "the depositor {} isn't an account of this wallet",
+                record.depositor
+            );
             Holder::Public(record.depositor)
         };
-        let mentions = vec![
-            depositor.signer(asset),
-            no_sign(record_id(&pool, &label), pool),
-            Holder::Private(holder).signer(pool),
-            no_sign(escrow_id(&pool, &asset), asset),
-        ];
-        self.send_pool(pool, asset, mentions, bosphorus_pool::Instruction::Ragequit { asset, label, amount: lot.amount }).await
+        let mut tx = Tx::root(Holder::Private(holder), pool);
+        if depositor.id() != holder {
+            tx.sign(depositor, pool);
+        }
+        tx.read(record_id(&pool, &label), pool).pda(pool, escrow_seed(&asset), asset);
+        tx.pay_to(depositor, asset);
+        let message = Message::Ragequit { asset, label, amount: lot.amount, depositor: record.depositor };
+        self.send_pool("pool.ragequit", tx, pool, asset, message).await
     }
 
     /// Waits for a sent tx and records it (the CLI's path; the app waits its own way).
@@ -335,9 +311,8 @@ pub struct Found {
     pub timestamp_ms: u64,
 }
 
-/// The ASP's scan: deposit records written by settled private txs, each with E10's admission
-/// rule applied to what the tx published. A deposit made by a public tx (a public holder) or by
-/// another program isn't found; it stays unapproved, and ragequit stays open.
+/// The ASP's scan: the deposit records every settled tx declares, each with E10's admission rule
+/// applied to the tx's public signers (the depositor's balance must have moved publicly).
 pub struct AspScanner {
     pub pool: AccountId,
     pub next_block: u64,
@@ -358,10 +333,24 @@ impl AspScanner {
             let end = (self.next_block + CHUNK - 1).min(last);
             for block in rpc.get_block_range(self.next_block, end).await? {
                 for tx in &block.body.transactions {
-                    let LeeTransaction::PrivacyPreserving(private) = tx else { continue };
-                    let actions: Vec<_> = private.message.public_actions.iter().map(|a| (a.account_id, a.effects.as_slice())).collect();
-                    let signers: Vec<_> = private.witness_set.signatures_and_public_keys().iter().map(|(_, pk)| AccountId::from(pk)).collect();
-                    for admission in bosphorus_pool::admissions(&self.pool, &actions, &signers) {
+                    let context = match tx {
+                        LeeTransaction::Public(tx) => &tx.message().public_context,
+                        LeeTransaction::PrivacyPreserving(tx) => &tx.message().public_context,
+                    };
+                    let signers: Vec<Actor> = context
+                        .actors
+                        .iter()
+                        .filter(|(a, authority)| **authority == Authority::Signer && context.authorized_accounts.contains(&a.account_id))
+                        .map(|(a, _)| *a)
+                        .collect();
+                    for actor in context.actors.keys().filter(|a| a.program_account_id == self.pool) {
+                        let Ok(Some(Shard::Record(deposit))) = client.pool_shard(self.pool, actor.account_id).await else { continue };
+                        // Seen once: the tx that wrote it names it first.
+                        if record_id(&self.pool, &deposit.label) != actor.account_id || found.iter().any(|f: &Found| f.admission.record == actor.account_id) {
+                            continue;
+                        }
+                        let admitted = bosphorus_pool::admitted(&deposit, &signers);
+                        let admission = Admission { record: actor.account_id, deposit, admitted };
                         found.push(Found { admission, tx: tx.hash(), block: block.header.block_id, timestamp_ms: block.header.timestamp });
                     }
                 }

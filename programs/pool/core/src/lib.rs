@@ -1,17 +1,17 @@
-//! `pool`: screened deposits, Privacy Pools on LEZ v0.3.1 (E10).
+//! `pool`: screened deposits, Privacy Pools on LEZ v0.4 (E10).
 //!
 //! A public account deposits into a per-asset escrow; the deposit's label goes, with the amount,
-//! into a lot on the holder's private account (`shard[pool]`), and a public record names the
-//! depositor. The ASP approves labels into a Merkle tree kept on chain. A withdrawal burns lots and
-//! proves, inside the private tx, that each label is under an accepted root, so the payout names
-//! no deposit. The depositor can always take a lot back publicly (`Ragequit`).
+//! into a lot on the holder's private account (this program's actor state there), and a public
+//! record names the depositor. The ASP approves labels into a Merkle tree kept on chain. A
+//! withdrawal burns lots and proves, inside the private tx, that each label is under an accepted
+//! root, so the payout names no deposit. The depositor can always take a lot back publicly (`Ragequit`).
 //!
 //! Screened markets (`design/screened-markets.md`): a registered lending instance pays a market's
 //! outflows into the holder's one *market lot* of the asset (`Pay`); it spends without a Merkle
-//! path, since only this program writes `shard[pool]` and only a registered market credits it.
+//! path, since only this program writes its actor state and only a registered market credits it.
 //!
-//! Shared by the guest and clients: instructions with their account layouts, effects, shard
-//! layouts and PDA seeds. The lot and tree logic is in `bosphorus_provenance`.
+//! Shared by the guest and clients: messages, actor state layouts and PDA seeds. The lot and tree
+//! logic is in `bosphorus_provenance`.
 
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use bosphorus_provenance::{
@@ -19,49 +19,66 @@ pub use bosphorus_provenance::{
     MerklePath, REMOVED, Removal,
 };
 use lee_core::{
-    account::{AccountId, ProgramShardSelector},
-    execution_state::DeferredPublicEffect,
-    native_token,
-    program::{ChainedCall, PdaSeed},
+    account::{AccountId, Actor},
+    program::{PdaSeed, SyncMessage},
 };
 use risc0_zkvm::sha::{Impl, Sha256 as _};
 
-/// `[instance]` etc.: account layouts are in each variant's doc. "Signs" means `is_authorized`: a
-/// signer, a private account with its `ask`, or a PDA. Accounts marked `(asset)` select the
-/// asset's shard (token instance or `0x00…00`), the rest this program's.
+/// Where each message runs is in its doc. "Signs" means the receiver is authorised: a signer, a
+/// private account with its `ask`, or a PDA; "with X's grant" means the tx's root holds a grant
+/// over `(X, pool)`, which a public signature or a private account's `ask` gives.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Instruction {
-    /// `[instance (this program's header, signs), config, approved]`. Only the header's key can
-    /// initialise.
+pub enum Message {
+    /// At `(instance, pool)`: this program's own header account, which must sign, so only the
+    /// header's key can initialise. Writes the config and the approved list.
     Init { asp: AccountId },
-    /// `[asp (signs), config, approved]`. Adds up to `MAX_APPROVE` labels to the approved set;
-    /// `root` is the set's root after, which the approved list's apply computes. Older roots stay
-    /// accepted.
+    /// At the config, with the ASP's grant. Adds up to `MAX_APPROVE` labels to the approved set;
+    /// `root` is the set's root after, which the approved list computes. Older roots stay accepted.
     Approve { labels: Vec<Label>, root: Hash },
-    /// `[asp (signs), config, approved]`. Removes up to `MAX_REMOVE` labels, each with its path in
-    /// the tree as it stands after the ones before; only `root` stays accepted, so a removed label
-    /// stops working at once.
+    /// At the config, with the ASP's grant. Removes up to `MAX_REMOVE` labels, each with its path
+    /// in the tree as it stands after the ones before; only `root` stays accepted, so a removed
+    /// label stops working at once.
     Remove { removals: Vec<Removal>, root: Hash },
-    /// `[depositor (signs, asset), record, holder, escrow (asset)]`. Moves `amount` into the
-    /// escrow, writes the public record and credits a lot to `holder` (a private account, for any
-    /// privacy). The ASP admits only deposits whose depositor shows a public debit (E10).
-    Deposit { asset: AccountId, amount: u128, nonce: [u8; 32] },
-    /// `[holder (signs), config, escrow (asset), to (asset)]`. Burns `spends` from the holder's
-    /// lots and pays their sum to `to`; each label must be under `root`, one of the accepted roots,
-    /// except the market lot's (no path). `root` is unchecked when every spend is the market lot's.
-    Withdraw { asset: AccountId, spends: Vec<Spend>, root: Hash },
-    /// `[depositor (signs, asset), record, holder (signs), escrow (asset)]`. The depositor takes
-    /// back what is left of its lot, exactly `amount`, publicly and whether or not approved.
-    Ragequit { asset: AccountId, label: Label, amount: u128 },
-    /// `[asp (signs), config]`. Lets `lending` (an instance id) pay into market lots, or stops it.
+    /// At `(depositor, pool)`, which signs, with the depositor's grant over its `asset` balance.
+    /// Moves `amount` into the escrow, writes the public record and credits a lot to `holder` (a
+    /// private account, for any privacy). The ASP admits only deposits whose depositor's balance
+    /// moved publicly (E10, [`admitted`]).
+    Deposit { asset: AccountId, amount: u128, nonce: [u8; 32], holder: AccountId },
+    /// At `(holder, pool)`, which signs: burns `spends` from its lots and pays their sum to `to`;
+    /// each label must be under `root`, one of the accepted roots, except the market lot's (no
+    /// path). `root` is unchecked when every spend is the market lot's.
+    Withdraw { asset: AccountId, spends: Vec<Spend>, root: Hash, to: AccountId },
+    /// At `(holder, pool)`, which signs, with the depositor's grant. The depositor takes back what
+    /// is left of its lot, exactly `amount`, publicly and whether or not approved.
+    Ragequit { asset: AccountId, label: Label, amount: u128, depositor: AccountId },
+    /// At the config, with the ASP's grant. Lets `lending` (an instance id) pay into market lots,
+    /// or stops it.
     SetMarket { lending: AccountId, registered: bool },
-    /// `[vault (signs, asset), config, holder, escrow (asset)]`. Called by a registered lending
-    /// instance: moves `amount` from its vault into the escrow and merges it into the holder's
-    /// market lot of `asset`.
-    Pay { asset: AccountId, amount: u128 },
+    /// At the config, from a registered lending instance, which has moved `amount` of `asset` from
+    /// its vault into the escrow in the same tx: merges it into `holder`'s market lot of `asset`.
+    Pay { asset: AccountId, amount: u128, holder: AccountId },
+    /// The messages below come from this program only.
+    /// At the config, from the header: write once.
+    InitConfig(Config),
+    /// At the approved list, from the header: write once (empty).
+    InitApproved,
+    /// At the approved list: add, then the root must be `root`.
+    ApproveLabels { labels: Vec<Label>, root: Hash },
+    /// At the approved list: remove, then the root must be `root`.
+    RemoveLabels { removals: Vec<Removal>, root: Hash },
+    /// At the config (read only): `root` is accepted.
+    CheckRoot { root: Hash },
+    /// At a record: write once.
+    Record(DepositRecord),
+    /// At a record: `depositor` takes the lot back, for this asset, and hasn't before.
+    Exit { depositor: AccountId, asset: AccountId },
+    /// At a holder: a new lot.
+    Credit(Lot),
+    /// At a holder: into its market lot.
+    Merge(Lot),
 }
 
-impl Instruction {
+impl Message {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Init { .. } => "init",
@@ -72,6 +89,7 @@ impl Instruction {
             Self::Ragequit { .. } => "ragequit",
             Self::SetMarket { .. } => "set_market",
             Self::Pay { .. } => "pay",
+            _ => "internal",
         }
     }
 }
@@ -83,38 +101,6 @@ pub struct Spend {
     pub label: Label,
     pub amount: u128,
     pub path: Option<MerklePath>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Effect {
-    /// Config: write once.
-    Init(Config),
-    /// Approved list: write once (empty).
-    InitApproved,
-    /// Config: the signer must be the ASP.
-    PushRoot { signer: AccountId, root: Hash, flush: bool },
-    /// Approved list: add, then the root must be `root`.
-    Approve { labels: Vec<Label>, root: Hash },
-    /// Approved list: remove, then the root must be `root`.
-    Remove { removals: Vec<Removal>, root: Hash },
-    /// Config (read only): `root` is accepted.
-    CheckRoot { root: Hash },
-    /// Record: write once.
-    Record(DepositRecord),
-    /// Record: the signer is its depositor, for this asset, and hasn't exited.
-    Exit { depositor: AccountId, asset: AccountId },
-    /// Holder: a new lot.
-    Credit(Lot),
-    /// Holder: `(label, amount)` out of its lots of `asset`.
-    Debit { asset: AccountId, spends: Vec<(Label, u128)> },
-    /// Holder: the whole lot, exactly as claimed.
-    Take(Lot),
-    /// Config: the signer must be the ASP.
-    SetMarket { signer: AccountId, lending: AccountId, registered: bool },
-    /// Config (read only): `caller` is a registered lending instance.
-    CheckMarket { caller: AccountId },
-    /// Holder: into its market lot.
-    Merge(Lot),
 }
 
 /// Lives in `PDA(pool, config_seed())`.
@@ -140,8 +126,8 @@ pub struct DepositRecord {
     pub exited: bool,
 }
 
-/// `shard[pool]` on every pool account. The tag stops one kind passing as another. A holder's
-/// empty shard means no lots.
+/// This program's actor state on every pool account. The tag stops one kind passing as another. A
+/// holder's empty state means no lots.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Shard {
     Config(Config),
@@ -203,21 +189,25 @@ pub fn record_id(pool: &AccountId, label: &Label) -> AccountId {
     AccountId::for_public_pda(pool, &record_seed(label))
 }
 
-/// A chained `Transfer` of `asset` (native or a token instance: same instruction bytes). `seed`
-/// authorises a debit from one of the caller's PDAs.
-pub fn transfer(asset: AccountId, from: AccountId, to: AccountId, amount: u128, seed: Option<PdaSeed>) -> ChainedCall {
-    let call = ChainedCall::new(
-        asset,
-        vec![ProgramShardSelector::new(from, asset), ProgramShardSelector::new(to, asset)],
-        &native_token::Instruction::Transfer { amount },
-    );
-    match seed {
-        Some(seed) => call.with_pda_seeds(vec![seed]),
-        None => call,
+/// A transfer of `asset` (native or a token instance: same message bytes). `seed` authorises a
+/// debit from one of the sender's PDAs; without it the sender attaches its grant over `from`.
+pub fn transfer(asset: AccountId, from: AccountId, to: AccountId, amount: u128, seed: Option<PdaSeed>) -> SyncMessage {
+    bosphorus_token::transfer(asset, from, to, amount, seed)
+}
+
+/// E10's admission rule. The program can't tell a public depositor from a private one, so only the
+/// published tx shows where a deposit came from: the depositor's balance must have moved publicly,
+/// i.e. the tx declares `(depositor, asset)` a public signer actor. A deposit from a private
+/// account debits inside the proof, so it isn't admitted.
+pub fn admitted(deposit: &DepositRecord, public_signers: &[Actor]) -> Result<(), &'static str> {
+    if public_signers.contains(&Actor::new(deposit.depositor, deposit.asset)) {
+        Ok(())
+    } else {
+        Err("the depositor's balance didn't move publicly: a private source")
     }
 }
 
-/// A deposit found in a settled private tx, and whether the ASP may screen it.
+/// A deposit found on chain, and whether the ASP may screen it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admission {
     pub record: AccountId,
@@ -226,39 +216,7 @@ pub struct Admission {
     pub admitted: Result<(), &'static str>,
 }
 
-/// E10's admission rule, over a private tx's public actions `(account, effects)` and its public
-/// signers. The program can't tell a public account from a private one (`AccountMeta` has no
-/// flag), so only the published tx shows where a deposit came from: its depositor must have
-/// signed and show a public debit of exactly the amount, and the escrow the matching credit. A
-/// deposit from a private account debits privately, so it isn't admitted.
-pub fn admissions(pool: &AccountId, actions: &[(AccountId, &[DeferredPublicEffect])], signers: &[AccountId]) -> Vec<Admission> {
-    let shows = |account: AccountId, asset: AccountId, expected: native_token::Effect| {
-        actions.iter().filter(|(id, _)| *id == account).flat_map(|(_, effects)| effects.iter()).any(|e| {
-            e.program_account_id == asset
-                && e.shard_program_account_id == asset
-                && borsh::from_slice::<native_token::Effect>(&e.data).is_ok_and(|effect| effect == expected)
-        })
-    };
-    let mut found = vec![];
-    for (account, effects) in actions {
-        for effect in effects.iter().filter(|e| e.program_account_id == *pool && e.shard_program_account_id == *pool) {
-            let Ok(Effect::Record(deposit)) = borsh::from_slice(&effect.data) else { continue };
-            let admitted = if !signers.contains(&deposit.depositor) {
-                Err("the depositor didn't sign: not a public account")
-            } else if !shows(deposit.depositor, deposit.asset, native_token::Effect::Debit(deposit.amount)) {
-                Err("no public debit from the depositor: a private source")
-            } else if !shows(escrow_id(pool, &deposit.asset), deposit.asset, native_token::Effect::Credit(deposit.amount)) {
-                Err("the escrow wasn't credited")
-            } else {
-                Ok(())
-            };
-            found.push(Admission { record: *account, deposit, admitted });
-        }
-    }
-    found
-}
-
-/// A holder's lots (an empty shard holds none).
+/// A holder's lots (an empty state holds none).
 pub fn decode_lots(data: &[u8]) -> Result<Lots, String> {
     if data.is_empty() {
         return Ok(Lots::default());
@@ -270,7 +228,7 @@ pub fn decode_lots(data: &[u8]) -> Result<Lots, String> {
     }
 }
 
-/// Canonical: no lots is an empty shard.
+/// Canonical: no lots is an empty state.
 pub fn encode_lots(lots: Lots) -> Vec<u8> {
     if lots.0.is_empty() { vec![] } else { borsh::to_vec(&Shard::Lots(lots)).expect("borsh serialization is infallible") }
 }

@@ -40,6 +40,7 @@ bos lending init --lending "$LENDING" --admin "$PAYER" --fee-recipient "$PAYER" 
 bos lending enable-lltv --lending "$LENDING" --admin "$PAYER" --lltv 80% > /dev/null
 bos lending enable-irm --lending "$LENDING" --admin "$PAYER" "${IRM[@]}" > /dev/null
 bos lending enable-asset --lending "$LENDING" --admin "$PAYER" --of "$TKA" > /dev/null
+bos lending enable-asset --lending "$LENDING" --admin "$PAYER" --of "$TKB" > /dev/null
 MARKET=$(bos market create --lending "$LENDING" --loan "$TKB" --collateral "$TKA" --oracle "$ORACLE" \
   --feed "$FEED" --lltv 80% "${IRM[@]}" --max-price-age 3600 --payer "$PAYER")
 ON=(--lending "$LENDING" --market "$MARKET" --payer "$PAYER")
@@ -56,7 +57,7 @@ private_owner() {
   owner=$(new_account private Private)
   stage=$(new_account public Public)
   bos token mint --token "$TKA" --authority "$PAYER" --to "$stage" --amount $(($1 * 100000000000)) > /dev/null
-  bos token shield --token "$TKA" --from "$stage" --to "$owner" --amount $(($1 * 100000000000)) > /dev/null
+  bos token shield --token "$TKA" --from "$stage" --to "$owner" --amount $(($1 * 100000000000)) --payer "$PAYER" > /dev/null
   echo "$owner"
 }
 # position: owner index borrow (100,000 TKA collateral; max borrow 200,000 TKB)

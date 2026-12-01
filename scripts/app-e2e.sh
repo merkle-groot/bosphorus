@@ -93,11 +93,14 @@ PUBLIC_LENDER=$(new_account public Public)
 STAGE=$(new_account public Public)
 bos token mint --token "$TKB" --authority "$PAYER" --to "$PUBLIC_LENDER" --amount 1000000000 --payer "$PAYER" > /dev/null
 bos token mint --token "$TKB" --authority "$PAYER" --to "$STAGE" --amount 100000000000 --payer "$PAYER" > /dev/null
-expect "$(bos token shield --token "$TKB" --from "$STAGE" --to "$LENDER" --amount 100000000000)" 100000000000 "shielded TKB"
+expect "$(bos token shield --token "$TKB" --from "$STAGE" --to "$LENDER" --amount 100000000000 --payer "$PAYER")" 100000000000 "shielded TKB"
+# LEZ v0.4 charges private txs: the private lender pays its own from private native LEZ.
+"$W" auth-transfer send --from "$PAYER" --to "$LENDER" --amount 1000000000 < /dev/null > /dev/null
 if [[ -n "${POOL:-}" ]]; then
   POOL_DEPOSITOR=$(new_account public Public)
   POOL_RECIPIENT=$(new_account public Public)
   bos token mint --token "$TKB" --authority "$PAYER" --to "$POOL_DEPOSITOR" --amount 4000000000 --payer "$PAYER" > /dev/null
+  "$W" auth-transfer send --from "$PAYER" --to "$POOL_DEPOSITOR" --amount 30000000 < /dev/null > /dev/null
 fi
 
 step "app: reads"

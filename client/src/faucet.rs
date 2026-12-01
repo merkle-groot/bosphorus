@@ -1,18 +1,15 @@
-//! The faucet (onboarding): test tokens and gas. A token drop is a public claim paid by the
-//! claimer; the first gas comes from a claim by the wallet's private account (a private tx,
-//! fee-exempt), paid to its public account.
+//! The faucet (onboarding): test tokens and gas. A public claimer sends a public claim; a private
+//! one proves a private claim, whose fee its private account pays (LEZ v0.4 charges private txs).
 
-use anyhow::{Context as _, Result, bail, ensure};
-use bosphorus_faucet::{Config as FaucetConfig, Drop, Instruction, Record, config_id, custody_id, is_native, mint_authority};
+use anyhow::{Context as _, Result, bail};
+use bosphorus_faucet::{Config as FaucetConfig, Drop, Message, Record, config_id, config_seed, custody_id, is_native, mint_seed};
 use common::HashType;
-use lee::{AccountId, ProgramShardSelector, program::Program};
-use lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID;
-use wallet::AccountMention;
+use lee::AccountId;
 
 pub use bosphorus_faucet::Config;
 pub use bosphorus_methods::FAUCET_ELF;
 
-use crate::{Client, Holder, PUBLISH_LAG_MS, TOKEN_ELF, funds::TransferSent, no_sign, now_ms, send_error};
+use crate::{Client, Holder, PUBLISH_LAG_MS, TOKEN_ELF, Tx, funds::TransferSent, now_ms};
 
 /// How far ahead a private claim's `t` goes. The faucet takes a claim only within
 /// `[t, t + CLAIM_WINDOW_MS)` (10 min), which a CPU proof outlasts (11 and 15 min on the M1,
@@ -28,80 +25,59 @@ fn private_claim_lead_ms() -> u64 {
 
 impl Client {
     pub async fn faucet_config(&self, faucet: AccountId) -> Result<FaucetConfig> {
-        let account = self.wallet.get_account_view(ProgramShardSelector::new(config_id(&faucet), faucet)).await?;
-        borsh::from_slice(account.data.shard(faucet)).with_context(|| format!("faucet {faucet} isn't initialised"))
+        let state = self.actor_state(Holder::Public(config_id(&faucet)), faucet).await?;
+        borsh::from_slice(&state).with_context(|| format!("faucet {faucet} isn't initialised"))
     }
 
     /// The claimer's record: on chain for a public account, from the wallet's notes for a private one.
     pub async fn faucet_record(&self, faucet: AccountId, claimer: Holder) -> Result<Record> {
-        let account = match claimer {
-            Holder::Public(id) => self.wallet.get_account_view(ProgramShardSelector::new(id, faucet)).await?,
-            Holder::Private(id) => self.wallet.get_account_private(id).unwrap_or_default(),
-        };
-        let shard = account.data.shard(faucet);
-        if shard.is_empty() {
+        let state = self.actor_state(claimer, faucet).await?;
+        if state.is_empty() {
             return Ok(Record::default());
         }
-        borsh::from_slice(shard).context("not a faucet record")
+        borsh::from_slice(&state).context("not a faucet record")
     }
 
     /// `Init`, signed by the faucet's own header key (held by this wallet if it deployed it).
     pub async fn faucet_init(&self, faucet: AccountId, drops: Vec<Drop>, cooldown_ms: u64, payer: AccountId) -> Result<()> {
-        let accounts = vec![Holder::Public(faucet).signer(faucet), no_sign(config_id(&faucet), faucet)];
-        self.send_public("faucet.init", faucet, accounts, Instruction::Init { drops: drops.clone(), cooldown_ms }, Some(payer)).await?;
+        let mut tx = Tx::root(Holder::Public(faucet), faucet);
+        tx.pda(faucet, config_seed(), faucet).program(faucet, FAUCET_ELF);
+        self.send_tx("faucet.init", &tx, Message::Init { drops: drops.clone(), cooldown_ms }, Some(payer)).await?;
         let config = self.faucet_config(faucet).await?;
-        ensure!(config.drops == drops && config.cooldown_ms == cooldown_ms, "init didn't apply: {config:?}");
+        anyhow::ensure!(config.drops == drops && config.cooldown_ms == cooldown_ms, "init didn't apply: {config:?}");
         Ok(())
     }
 
-    /// The mentions of a claim, in instruction order (`bosphorus_faucet::claim_selectors`).
-    /// `to` signs too when it's the claimer or the fee payer: one account takes one identity in a tx.
-    fn claim_mentions(faucet: AccountId, asset: AccountId, claimer: Holder, to: Holder, payer: Option<AccountId>) -> Vec<AccountMention> {
-        let mut out = vec![claimer.signer(faucet), no_sign(config_id(&faucet), faucet)];
+    /// A claim's tx: the claimer's record as root, the config, the payout's accounts. Returns it
+    /// with the address to pay.
+    fn claim_tx(faucet: AccountId, asset: AccountId, claimer: Holder, to: Holder) -> (Tx, AccountId) {
+        let mut tx = Tx::root(claimer, faucet);
+        tx.read(config_id(&faucet), faucet).program(faucet, FAUCET_ELF);
         if is_native(&asset) {
-            out.push(no_sign(custody_id(&faucet), NATIVE_TOKEN_PROGRAM_ID));
+            tx.read(custody_id(&faucet), asset);
         } else {
-            out.push(no_sign(mint_authority(&faucet), asset));
-            out.push(no_sign(bosphorus_token::config_id(&asset), asset));
+            tx.pda(faucet, mint_seed(), asset).read(bosphorus_token::config_id(&asset), asset).program(asset, TOKEN_ELF);
         }
-        out.push(match to {
-            Holder::Public(id) if to != claimer && payer != Some(id) => no_sign(id, asset),
-            _ => to.signer(asset),
-        });
-        out
+        let to = tx.pay_to(to, asset);
+        (tx, to)
     }
 
     /// Sends a claim of `asset`'s drop for `claimer`, paid to `to`. A public claimer sends a
     /// public tx, its fee paid by `payer` (default: the claimer); a private one proves a private tx
-    /// (fee-exempt), paid to a public account or to the claimer itself. Errors before sending if the cooldown hasn't passed.
+    /// whose fee its private account pays. Errors before sending if the cooldown hasn't passed.
     pub async fn send_faucet_claim(&self, faucet: AccountId, asset: AccountId, claimer: Holder, to: Holder, payer: Option<AccountId>) -> Result<TransferSent> {
         let config = self.faucet_config(faucet).await?;
         let amount = config.drop_of(&asset).with_context(|| format!("the faucet doesn't drop {asset}"))?;
-        let t = now_ms()?.saturating_sub(PUBLISH_LAG_MS) + if matches!(claimer, Holder::Private(_)) { private_claim_lead_ms() } else { 0 };
+        let t = now_ms()?.saturating_sub(PUBLISH_LAG_MS) + if claimer.is_private() { private_claim_lead_ms() } else { 0 };
         let next = self.faucet_record(faucet, claimer).await?.next_claim(&asset, config.cooldown_ms);
         if t < next {
             bail!(crate::lending::Refusal::FaucetCooldown { asset, next_ms: next });
         }
-        let ix = Instruction::Claim { asset, amount, cooldown_ms: config.cooldown_ms, t };
-        let accounts = Self::claim_mentions(faucet, asset, claimer, to, payer);
-        let data = Program::serialize_instruction(ix)?;
+        let (tx, to) = Self::claim_tx(faucet, asset, claimer, to);
+        let message = Message::Claim { asset, amount, cooldown_ms: config.cooldown_ms, t, to };
         let started_ms = now_ms()?;
-        let (hash, decode) = match claimer {
-            Holder::Public(id) => {
-                self.check_payer(payer.unwrap_or(id)).await?;
-                (self.wallet.send_pub_tx_paid_by(accounts, data, faucet, payer).await.map_err(send_error)?, vec![])
-            }
-            Holder::Private(id) => {
-                // Paid to a public account, or to the claimer itself (one private account, two shards).
-                ensure!(matches!(to, Holder::Public(_)) || to == claimer, "a private claim pays a public account or the claimer");
-                let deps: Vec<(AccountId, &'static [u8])> = if is_native(&asset) { vec![] } else { vec![(asset, TOKEN_ELF)] };
-                let program = self.program_with(faucet, FAUCET_ELF, &deps).await?;
-                let (hash, secrets) = self.wallet.send_privacy_preserving_tx(accounts, data, &program).await.map_err(send_error)?;
-                let secret = secrets.into_iter().next().context("no shared secret for the claimer")?;
-                (hash, vec![(secret, id)])
-            }
-        };
-        Ok(TransferSent { hash, decode, label: "faucet.claim", started_ms, submitted_ms: now_ms()? })
+        let (hash, proving_ms) = self.submit(&tx, message, payer.filter(|_| !claimer.is_private())).await?;
+        Ok(TransferSent { hash, private: tx.private(), label: "faucet.claim", started_ms, submitted_ms: now_ms()?, proving_ms })
     }
 
     /// [`Self::send_faucet_claim`], then waits for it and records it.

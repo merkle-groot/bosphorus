@@ -6,18 +6,19 @@
 //! re-checks every claim against the state then (constraints §7), so this is what decides landing.
 //! Proofs are dev-mode (instant); D is simulated time.
 //!
-//! `RISC0_DEV_MODE=1 cargo test -p bosphorus-methods --release --test landing -- --ignored --nocapture`
+//! `RISC0_DEV_MODE=1 cargo test -p bosphorus-methods --test landing -- --ignored --nocapture`
 //! Knobs: `LANDING_TRIALS` (40), `LANDING_DELAY_MIN` (10), `LANDING_VOL` (annual, 0.8).
 
 mod common;
 
 use bosphorus_core::{WAD, claims};
-use bosphorus_lending::{HealthClaim, Instruction, Interval, Salt, U256, Window, position_id};
-use bosphorus_methods::{LENDING_ELF, TOKEN_ELF};
+use bosphorus_lending::{HealthClaim, Interval, Message, Salt, U256, Window, position_seed};
+use bosphorus_methods::{LENDING_ELF, ORACLE_ELF, TOKEN_ELF};
 use common::{
-    private::Keys,
+    private::{Keys, PrivateAccount, PrivateTx},
     world::{ALICE, BOB, World, setup},
 };
+use lee::{AccountId, Actor, PrivacyPreservingTransaction};
 use lee_core::native_token::encode_balance;
 
 const SALT: Salt = [0x77; 32];
@@ -63,27 +64,38 @@ enum Outcome {
 /// 100,000 TKA of collateral in its salted position.
 const OWNER_COLLATERAL: u128 = 100_000_000_000;
 
-fn base() -> (World, common::private::PrivateAccount) {
+/// Proves a lending message at the owner's lending actor.
+fn prove(w: &World, owner: &PrivateAccount, public: Vec<Actor>, message: Message) -> PrivacyPreservingTransaction {
+    let programs = [(w.lending, LENDING_ELF), (w.tka, TOKEN_ELF), (w.tkb, TOKEN_ELF), (w.oracle, ORACLE_ELF)];
+    let witness = owner.witness(&w.chain, Some(&[w.lending, w.tka, w.tkb]));
+    let tx = PrivateTx { root: w.l(owner.keys.id()), public, signers: &[], witnesses: vec![witness], programs: &programs };
+    w.chain.prove(tx, message).unwrap()
+}
+
+fn position(w: &mut World, owner: &PrivateAccount) -> AccountId {
+    w.chain.pda(w.lending, position_seed(&w.params.id(), &owner.keys.id(), &SALT))
+}
+
+fn base() -> (World, PrivateAccount) {
     let mut w = setup();
     w.supply(BOB, w.position_of(BOB), 600_000_000_000).unwrap();
     w.supply_collateral(ALICE, w.position_of(ALICE), 1_000_000_000_000).unwrap();
     w.borrow(ALICE, 400_000_000_000).unwrap();
     let mut owner = w.chain.private_account(Keys::new(70), &[(w.tka, encode_balance(OWNER_COLLATERAL))]);
     let m = w.accounts();
-    let position = position_id(&w.lending, &w.params.id(), &owner.keys.id(), &SALT);
-    let ix = Instruction::SupplyCollateral { params: w.params.clone(), assets: OWNER_COLLATERAL, funding: None };
-    let deps = [(w.tka, TOKEN_ELF), (w.tkb, TOKEN_ELF)];
-    let witness = owner.witness(&w.chain, true);
-    let selectors = vec![(position, w.lending), (owner.keys.id(), w.tka), (m.collateral_vault, w.tka)];
-    let tx = w.chain.prove(w.lending, LENDING_ELF, &deps, selectors, vec![witness], ix).unwrap();
+    let position = position(&mut w, &owner);
+    w.register();
+    let message = Message::SupplyCollateral { params: w.params.clone(), assets: OWNER_COLLATERAL, funding: None, position };
+    let tx = prove(&w, &owner, vec![w.l(position), Actor::new(m.collateral_vault, w.tka)], message);
     w.chain.settle(&tx).unwrap();
-    owner.advance(&tx, |a| a.data.set_shard(w.tka, encode_balance(0)));
+    let tka = w.tka;
+    owner.advance(&tx, |a| a.data.set_actor_state(tka, encode_balance(0)));
     (w, owner)
 }
 
 /// One trial: claims at t₀, `delay_ms` of market activity, settle.
 fn trial(
-    base: &(World, common::private::PrivateAccount),
+    base: &(World, PrivateAccount),
     rng: &mut Rng,
     (price_width, ratio_width, ahead_ms): (u128, u128, u64),
     delay_ms: u64,
@@ -91,7 +103,7 @@ fn trial(
 ) -> Outcome {
     let (mut w, owner) = (base.0.clone(), base.1.clone());
     let m = w.accounts();
-    let position = position_id(&w.lending, &w.params.id(), &owner.keys.id(), &SALT);
+    let position = position(&mut w, &owner);
 
     // t₀: the client reads market and feed and builds claims (ClaimConfig::claims, ::price).
     let t = w.chain.now;
@@ -99,10 +111,9 @@ fn trial(
     let price = Interval { lo: claims::price_claim(w.price(), price_width).unwrap().lo, hi: U256::MAX };
     let health = HealthClaim { price, rb, window: Window { t, w: delay_ms + 5 * 60_000 } };
     // Borrow half the position's limit at t₀'s price: a borrower keeping a buffer.
-    let ix = Instruction::Borrow { params: w.params.clone(), assets: 100_000_000_000, salt: SALT, health };
-    let selectors = vec![(owner.keys.id(), w.tkb), (m.market, w.lending), (position, w.lending), (w.feed, w.oracle), (m.loan_vault, w.tkb)];
-    let deps = [(w.tka, TOKEN_ELF), (w.tkb, TOKEN_ELF)];
-    let tx = w.chain.prove(w.lending, LENDING_ELF, &deps, selectors, vec![owner.witness(&w.chain, true)], ix).unwrap();
+    let message = Message::Borrow { params: w.params.clone(), assets: 100_000_000_000, salt: SALT, health, to: owner.payout() };
+    let public = vec![w.l(m.market), w.l(position), Actor::new(w.feed, w.oracle), Actor::new(m.loan_vault, w.tkb)];
+    let tx = prove(&w, &owner, public, message);
 
     // While it proves: a price every 30 s, and a public borrow or repay every 60 s.
     let mut p = 2.5f64;

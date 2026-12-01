@@ -124,6 +124,10 @@ enum Token {
         to: Holder,
         #[arg(long)]
         amount: u128,
+        /// Pays the private tx's fee publicly (it co-signs, so it's linked to the tx); default:
+        /// `from`.
+        #[arg(long)]
+        payer: Option<Holder>,
     },
     Balance {
         #[arg(long)]
@@ -277,8 +281,8 @@ async fn run(command: Command) -> Result<()> {
                 client.token_transfer(id(token), id(from), id(to), amount, payer(p)).await?;
                 println!("{}", client.token_balance(id(token), from).await?);
             }
-            Token::Shield { token, from, to, amount } => {
-                client.token_shield(id(token), id(from), id(to), amount).await?;
+            Token::Shield { token, from, to, amount, payer: p } => {
+                client.token_shield(id(token), id(from), id(to), amount, payer(p)).await?;
                 println!("{}", client.token_balance(id(token), to).await?);
             }
             Token::Balance { token, account } => println!("{}", client.token_balance(id(token), account).await?),

@@ -1,13 +1,16 @@
-//! `oracle`: push price feeds with a fixed shard layout (design §2.2).
+//! `oracle`: push price feeds (design §2.2).
 //!
-//! A consumer can't call an oracle and get a value back on v0.3.1, so `lending` inspects the feed
-//! account and decodes [`Feed`] itself. Any program writing this layout can serve as an oracle.
+//! A feed is this program's actor state on a PDA of the publisher and name. A consumer can't read
+//! another program's state on v0.4, so `lending` sends the feed a [`Message::Check`] with its claim:
+//! the feed asserts it and the tx fails otherwise (`inspect` did this on v0.3.1). Any program
+//! answering `Check` this way can serve as an oracle.
 
 use borsh::{BorshDeserialize, BorshSerialize};
+pub use bosphorus_core::U256;
+use bosphorus_core::Interval;
 use lee_core::{account::AccountId, program::PdaSeed};
 use risc0_zkvm::sha::{Impl, Sha256 as _};
 
-pub use bosphorus_core::U256;
 /// `Publish` sets the window `[timestamp, timestamp + PUBLISH_WINDOW_MS)`: a publisher can't
 /// post-date a price, and a delayed publish expires. 10 min outlasts all but the longest testnet
 /// stalls (findings F3); a late publish still carries its own timestamp, so lending sees its real age.
@@ -15,20 +18,20 @@ pub const PUBLISH_WINDOW_MS: u64 = 10 * 60_000;
 pub const MAX_NAME_LEN: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Instruction {
-    /// Accounts: `[publisher, feed]`. The publisher signs and is fixed for the feed's lifetime.
+pub enum Message {
+    /// At `(publisher, oracle)`, which signs and is fixed for the feed's lifetime.
     CreateFeed { name: String },
-    /// Accounts: `[publisher, feed]`. `timestamp` is in ms and must be newer than the last one.
+    /// At the feed. The publisher signs (the tx declares `(publisher, oracle)` a signer).
+    /// `timestamp` is in ms and must be newer than the last one.
     Publish { price: U256, timestamp: u64 },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Effect {
+    /// At the feed, from anyone: the price is inside `claim` and no older than `max_age` at
+    /// `window_end` (`bosphorus_core::claims::check_price`).
+    Check { claim: Interval<U256>, max_age: u64, window_end: u64 },
+    /// At the feed, from this program: write once.
     Create { publisher: AccountId },
-    Publish { publisher: AccountId, price: U256, timestamp: u64 },
 }
 
-/// `shard[oracle]` of the feed account. Fixed size (80 bytes borsh).
+/// The feed's actor state. Fixed size (80 bytes borsh).
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Feed {
     /// Loan-asset base units per collateral-asset base unit × 1e36 (`bosphorus_core::scale_price`).

@@ -7,11 +7,12 @@
 mod common;
 
 use bosphorus_core::{MAX_WINDOW_MS, WAD, claims};
-use bosphorus_lending::{HealthClaim, Instruction, Interval, LiquidationAmount, Shard, U256, Window, config_id, position_id};
+use bosphorus_lending::{HealthClaim, Interval, LiquidationAmount, Message, Shard, U256, Window, config_id, position_id};
 use common::{
     addr, key,
     world::{ADMIN, ALICE, BOB, KEEPER, LENDING, MALLORY, W, World, ZERO, at_the_limit, funded, setup},
 };
+use lee::Actor;
 
 #[test]
 fn a_non_owner_cant_withdraw_borrow_or_withdraw_collateral() {
@@ -127,7 +128,8 @@ fn donations_dont_move_the_ratios() {
     let before = w.ratios();
     let vault = w.accounts().loan_vault;
     let tkb = w.tkb;
-    w.chain.call(tkb, vec![(addr(&key(MALLORY)), tkb), (vault, tkb)], &[&key(MALLORY)], bosphorus_token::Instruction::Transfer { amount: 1_000_000_000 }).unwrap();
+    let donate = bosphorus_token::Message::Transfer { to: vault, amount: 1_000_000_000 };
+    w.chain.send(Actor::new(addr(&key(MALLORY)), tkb), &[Actor::new(vault, tkb)], &[&key(MALLORY)], donate).unwrap();
     assert_eq!(w.ratios(), before);
     let shares = w.position(BOB).supply_shares;
     w.supply(BOB, w.position_of(BOB), 1_000_000).unwrap();
@@ -137,52 +139,53 @@ fn donations_dont_move_the_ratios() {
 #[test]
 fn admin_ops_need_the_admin() {
     let mut w = setup();
-    let (l, config) = (w.lending, config_id(&w.lending));
-    let as_ = |k: u8| vec![(addr(&key(k)), l), (config, l)];
     let lltv = WAD / 2;
-    assert!(w.lend(Instruction::EnableLltv { lltv }, as_(MALLORY), &[&key(MALLORY)]).is_err());
-    assert!(w.lend(Instruction::EnableLltv { lltv }, as_(ADMIN), &[]).is_err(), "unsigned");
-    assert!(w.lend(Instruction::SetFeeRecipient { fee_recipient: addr(&key(MALLORY)) }, as_(MALLORY), &[&key(MALLORY)]).is_err());
-    let set_fee = |w: &World| Instruction::SetFee { params: w.params.clone(), fee: WAD / 10, window: w.window() };
-    let mut accounts = as_(MALLORY);
-    accounts.push((w.accounts().market, l));
-    assert!(w.lend(set_fee(&w), accounts, &[&key(MALLORY)]).is_err());
-    let init = Instruction::Init { admin: addr(&key(MALLORY)), fee_recipient: addr(&key(MALLORY)) };
-    assert!(w.lend(init.clone(), vec![(l, l), (config, l)], &[&key(LENDING)]).is_err(), "re-init");
+    assert!(w.admin_as(MALLORY, Some(MALLORY), Message::EnableLltv { lltv }).is_err());
+    assert!(w.admin_as(ADMIN, None, Message::EnableLltv { lltv }).is_err(), "unsigned");
+    assert!(w.admin_as(ADMIN, Some(MALLORY), Message::EnableLltv { lltv }).is_err(), "mallory signed for the admin");
+    let recipient = Message::SetFeeRecipient { fee_recipient: addr(&key(MALLORY)) };
+    assert!(w.admin_as(MALLORY, Some(MALLORY), recipient).is_err());
+    let set_fee = |w: &World| Message::SetFee { params: w.params.clone(), fee: WAD / 10, window: w.window() };
+    assert!(w.admin_as(MALLORY, Some(MALLORY), set_fee(&w)).is_err());
+    let l = w.lending;
+    let init = Message::Init { admin: addr(&key(MALLORY)), fee_recipient: addr(&key(MALLORY)) };
+    let config = w.l(config_id(&l));
+    assert!(w.lend(w.l(l), init.clone(), vec![config], &[&key(LENDING)]).is_err(), "re-init");
+    // Straight to the market: only this program writes it.
+    let market = w.l(w.accounts().market);
+    let forged = Message::Market { market_id: w.params.id(), t: w.chain.now, op: bosphorus_core::MarketOp::SetFee { fee: WAD / 10 } };
+    assert!(w.lend(market, forged, vec![], &[&key(MALLORY)]).is_err(), "market op from outside");
 
     // A market with a disabled LLTV can't be created; the admin can enable it.
     w.params.lltv = lltv;
     assert!(w.create_market().is_err(), "LLTV not enabled");
-    w.lend(Instruction::EnableLltv { lltv }, as_(ADMIN), &[&key(ADMIN)]).unwrap();
+    w.admin(Message::EnableLltv { lltv }).unwrap();
     w.create_market().unwrap();
     assert!(w.create_market().is_err(), "already exists");
-    let mut accounts = as_(ADMIN);
-    accounts.push((w.accounts().market, l));
-    w.lend(set_fee(&w), accounts, &[&key(ADMIN)]).unwrap();
+    w.admin(set_fee(&w)).unwrap();
     assert_eq!(w.market().state.fee, WAD / 10);
 }
 
-/// Findings F1: a market's assets must run enabled bytecode behind an immutable header, or a
-/// malicious "token" could move the balances of anyone who signs a tx in that market.
+/// Findings F1: a market's assets must be instances the admin enabled (each checked for its
+/// bytecode and an immutable header), or a malicious "token" could fake the vaults' balances.
 #[test]
-fn markets_only_take_enabled_immutable_asset_bytecode() {
+fn markets_only_take_enabled_asset_instances() {
     let mut w = setup();
-    let token = w.chain.header(w.tka).image_id;
-    let as_ = |k: u8| vec![(addr(&key(k)), w.lending), (config_id(&w.lending), w.lending)];
-    assert!(w.lend(Instruction::EnableAsset { image_id: [7; 8] }, as_(MALLORY), &[&key(MALLORY)]).is_err(), "not the admin");
+    let other = w.chain.instance(w.chain.header(w.tka).program_first_segment, &key(30));
+    assert!(w.admin_as(MALLORY, Some(MALLORY), Message::EnableAsset { asset: other }).is_err(), "not the admin");
 
-    // Other bytecode (the oracle program) as collateral, claimed honestly or as the token's.
+    // Another instance of the token's bytecode, or another program, isn't enabled.
+    w.params.collateral_asset = other;
+    assert!(w.create_market().is_err(), "instance not enabled");
     w.params.collateral_asset = w.oracle;
-    let oracle = w.chain.header(w.oracle).image_id;
-    assert!(w.create_market_claiming(vec![token, oracle]).is_err(), "bytecode not enabled");
-    assert!(w.create_market_claiming(vec![token, token]).is_err(), "claimed image doesn't match the header");
+    assert!(w.create_market().is_err(), "another program");
 
-    // The token's own bytecode behind a header that can still be updated.
-    let first = w.chain.header(w.tka).program_first_segment;
-    w.params.collateral_asset = w.chain.instance_with(first, &key(30), false);
-    assert!(w.create_market().is_err(), "mutable header");
+    // Once the admin enables it, it can.
+    w.params.collateral_asset = other;
+    w.admin(Message::EnableAsset { asset: other }).unwrap();
+    w.create_market().unwrap();
 
-    // The native token needs no header.
+    // The native token needs no enabling.
     w.params.collateral_asset = lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID;
     w.create_market().unwrap();
 }
@@ -193,7 +196,7 @@ fn a_healthy_position_cant_be_liquidated() {
     let (claimed, price, rb) = w.liquidation_claims(ALICE);
     let some = LiquidationAmount::RepayShares(claimed.borrow_shares / 10);
     assert!(w.liquidate_with(ALICE, claimed, some, price, rb).is_err(), "healthy, honest claims");
-    // Claims that would make it look unhealthy are rejected by the feed's and the market's applies.
+    // Claims that would make it look unhealthy are rejected by the feed and the market.
     let low_price = Interval { lo: U256::ZERO, hi: price.hi * U256::from(9u8) / U256::from(10u8) };
     assert!(w.liquidate_with(ALICE, claimed, some, low_price, rb).is_err(), "price claim below the feed");
     let high_rb = Interval { lo: rb.hi * 2, hi: rb.hi * 3 };
@@ -247,9 +250,8 @@ fn bad_debt_lowers_rs_and_zeroes_the_position() {
 #[test]
 fn fees_go_to_the_fee_recipient() {
     let mut w = at_the_limit();
-    let accounts = vec![(addr(&key(ADMIN)), w.lending), (config_id(&w.lending), w.lending), (w.accounts().market, w.lending)];
-    let set_fee = Instruction::SetFee { params: w.params.clone(), fee: WAD / 10, window: w.window() };
-    w.lend(set_fee, accounts, &[&key(ADMIN)]).unwrap();
+    let set_fee = Message::SetFee { params: w.params.clone(), fee: WAD / 10, window: w.window() };
+    w.admin(set_fee).unwrap();
     w.chain.now += 30 * 24 * 3_600_000;
     w.publish("2.5");
     w.repay(ALICE, w.position_of(ALICE), 1_000_000).unwrap(); // accrues a month of interest
@@ -261,12 +263,12 @@ fn fees_go_to_the_fee_recipient() {
     w.claim_fees(addr(&key(ADMIN)), pending).unwrap(); // anyone can submit it
     assert_eq!(w.market().state.pending_fee_shares, 0);
     let recipient = position_id(&w.lending, &w.params.id(), &addr(&key(ADMIN)), &ZERO);
-    let shard = w.chain.shard(recipient, w.lending);
-    let Shard::Position(p) = borsh::from_slice(&shard).unwrap() else { panic!() };
+    let state = w.chain.state_of(recipient, w.lending);
+    let Shard::Position(p) = borsh::from_slice(&state).unwrap() else { panic!() };
     assert_eq!(p.supply_shares, pending);
 }
 
-/// Plan 2.5: charged cycles per operation (the sequencer's execution gas), small shards.
+/// Plan 2.5: charged cycles per operation (the sequencer's execution gas), small states.
 #[test]
 #[ignore = "prints the cycle table"]
 fn cycle_table() {
@@ -293,9 +295,8 @@ fn cycle_table() {
     let alice = w.position_of(ALICE);
     rows.push(("withdraw_collateral (no debt, no price)", w.withdraw_collateral_as(ALICE, Some(ALICE), alice, 100_000, None).unwrap()));
     let mut fees = at_the_limit();
-    let accounts = vec![(addr(&key(ADMIN)), fees.lending), (config_id(&fees.lending), fees.lending), (fees.accounts().market, fees.lending)];
-    let set_fee = Instruction::SetFee { params: fees.params.clone(), fee: WAD / 10, window: fees.window() };
-    rows.push(("set_fee", fees.lend(set_fee, accounts, &[&key(ADMIN)]).unwrap()));
+    let set_fee = Message::SetFee { params: fees.params.clone(), fee: WAD / 10, window: fees.window() };
+    rows.push(("set_fee", fees.admin(set_fee).unwrap()));
     fees.chain.now += 30 * 24 * 3_600_000;
     fees.publish("2.5");
     fees.repay(ALICE, fees.position_of(ALICE), 1_000_000).unwrap();
@@ -307,14 +308,15 @@ fn cycle_table() {
     let mut bad = at_the_limit();
     bad.publish("1");
     rows.push(("liquidate (seize all, bad debt)", bad.liquidate(ALICE).unwrap().0));
-    let tkb = w.tkb;
-    let transfer = bosphorus_token::Instruction::Transfer { amount: 1 };
-    rows.push(("(token transfer, for reference)", w.chain.call(tkb, vec![(addr(&key(BOB)), tkb), (addr(&key(ALICE)), tkb)], &[&key(BOB)], transfer).unwrap()));
-    let market_len = w.chain.shard(w.accounts().market, w.lending).len();
-    let position_len = w.chain.shard(w.position_of(ALICE), w.lending).len();
+    let (tkb, alice) = (w.tkb, addr(&key(ALICE)));
+    let transfer = bosphorus_token::Message::Transfer { to: alice, amount: 1 };
+    let cycles = w.chain.send(Actor::new(addr(&key(BOB)), tkb), &[Actor::new(alice, tkb)], &[&key(BOB)], transfer).unwrap();
+    rows.push(("(token transfer, for reference)", cycles));
+    let market_len = w.chain.state_of(w.accounts().market, w.lending).len();
+    let position_len = w.chain.state_of(w.position_of(ALICE), w.lending).len();
     println!("\n| op | cycles |\n|---|---:|");
     for (op, cycles) in rows {
         println!("| {op} | {cycles} |");
     }
-    println!("\nshards: market {market_len} B, position {position_len} B");
+    println!("\nactor states: market {market_len} B, position {position_len} B");
 }

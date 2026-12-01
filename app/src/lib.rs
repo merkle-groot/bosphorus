@@ -34,7 +34,7 @@ use bosphorus_client::{
     funds::TransferSent,
     lending::{
         ClaimConfig, Expect, HashType, LeeTransaction, Market, MarketAccounts, MarketId, MarketParams, On, Owner, Position, Prepared, Refusal, Scanner, Sent,
-        SharedSecretKey, market_id_hex, market_status, now_ms, parse_market_id, position_status,
+        market_id_hex, market_status, now_ms, parse_market_id, position_status,
     },
     pool::{Label, LotState, hex32, parse_label},
 };
@@ -47,7 +47,7 @@ use tokio::sync::{RwLock, broadcast, mpsc};
 use jobs::{Expected, Job, State, Store, Verdict, settle};
 
 /// What `wallet::BEFORE_SEND` calls.
-type SendHook = Box<dyn Fn(HashType, &[SharedSecretKey]) + Send + Sync>;
+type SendHook = Box<dyn Fn(HashType) + Send + Sync>;
 
 /// How often a job looks for its tx (the localnet makes a block every 15 s, the testnet every 10 s).
 const POLL: Duration = Duration::from_secs(3);
@@ -238,18 +238,6 @@ fn public(id: AccountId) -> String {
     Holder::Public(id).to_string()
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex32(s: &str) -> Result<[u8; 32]> {
-    ensure!(s.len() == 64, "expected 32 bytes of hex");
-    let mut out = [0; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)?;
-    }
-    Ok(out)
-}
 
 pub struct Config {
     /// The wallet's directory; `None` is `LEE_WALLET_HOME_DIR`, like the `wallet` binary.
@@ -326,7 +314,7 @@ impl App {
     pub async fn open(config: Config) -> Result<Self> {
         let (client, home) = match &config.wallet_home {
             Some(home) => (Client::open(home).with_context(|| format!("opening the wallet in {}", home.display()))?, home.clone()),
-            None => (Client::from_env().context("opening the wallet (is LEE_WALLET_HOME_DIR set?)")?, wallet::helperfunctions::get_home()?),
+            None => (Client::from_env().context("opening the wallet (is LEE_WALLET_HOME_DIR set?)")?, wallet::utils::get_home()?),
         };
         // Before any job is resumed.
         let locks = [lock(&home)?, lock(&config.data_dir)?];
@@ -620,7 +608,7 @@ impl App {
         let storage = client.wallet.storage();
         // Held sub-accounts (one per market lent in) are part of their owner, not accounts of their own.
         let sub = |id: &wallet::account::AccountIdWithPrivacy| match id {
-            wallet::account::AccountIdWithPrivacy::Private(a) => storage.key_chain().private_account(*a).is_some_and(|f| f.kind.identifier().as_ref().starts_with(&bosphorus_client::lending::HELD_TAG)),
+            wallet::account::AccountIdWithPrivacy::Private(a) => client.is_held_sub(*a),
             wallet::account::AccountIdWithPrivacy::Public(_) => false,
         };
         let ids: Vec<_> = storage
@@ -757,7 +745,7 @@ impl App {
         }
         if let Holder::Private(id) = owner {
             // Held on the account itself (before sub-accounts), or on its sub-account for the market.
-            for held in [Some(id), client.held_sub(id, &market).ok().map(|(sub, _)| sub)].into_iter().flatten() {
+            for held in [Some(id), client.held_sub(&market)].into_iter().flatten() {
                 if let Some(p) = client.position(lending, held).await?
                     && p.market_id == market
                 {
@@ -809,7 +797,7 @@ impl App {
             m.check(&client).await?;
             let hook = {
                 let marked = marked.clone();
-                Box::new(move |hash: HashType, _: &[SharedSecretKey]| *marked.lock().expect("hash lock") = Some(hash)) as SendHook
+                Box::new(move |hash: HashType| *marked.lock().expect("hash lock") = Some(hash)) as SendHook
             };
             wallet::BEFORE_SEND.scope(hook, m.send(&client)).await
         };
@@ -840,7 +828,7 @@ impl App {
                     }
                     None => false,
                 };
-                // Without its secrets (the reply was lost) a private tx's notes show up at the next sync.
+                // A private tx whose reply was lost shows up in the wallet at the next sync.
                 let mut v = json!({ "tx": hash.to_string(), "block": block, "decoded": synced || matches!(*tx, LeeTransaction::Public(_)) });
                 if let Some(label) = label {
                     v["label"] = json!(hex32(&label));
@@ -918,7 +906,7 @@ impl App {
         for holder in privates {
             for (lot, state) in client.pool_lot_states(pool, holder).await? {
                 let depositor = client.pool_record(pool, &lot.label).await?.map(|r| r.depositor);
-                let ours = depositor.is_some_and(|d| client.wallet.get_account_public_signing_key(d).is_some() || client.wallet.resolve_private_account(d).is_some());
+                let ours = depositor.is_some_and(|d| client.wallet.storage().key_chain().pub_account_secret(d).is_some() || client.wallet.resolve_private_account(d).is_some());
                 let asset = AccountId::new(lot.asset);
                 lots.push(json!({
                     "account": Holder::Private(holder).to_string(),
@@ -1223,7 +1211,10 @@ async fn prepare(client: &Client, lending: AccountId, r: &OpRequest) -> Result<P
 /// sub-account for the market ([`Client::held_account`]).
 async fn held_owner(client: &Client, lending: AccountId, market: &MarketId, holder: Holder) -> Result<Owner> {
     match holder {
-        Holder::Private(id) => Ok(Owner::held(Holder::Private(client.held_account(lending, id, market).await?))),
+        Holder::Private(id) => {
+            let held = client.held_account(lending, id, market).await?.context("no sub-account for this market yet")?;
+            Ok(Owner::held(Holder::Private(held)))
+        }
         Holder::Public(_) => Err(coded("bad_request", "only private accounts hold their lending")),
     }
 }
@@ -1326,15 +1317,21 @@ impl Inner {
         }
     }
 
-    /// Prepares, proves (private) and sends. The tx's hash and secrets are saved just before it is
+    /// Prepares, proves (private) and sends. The tx's hash is saved just before it is
     /// handed to the sequencer (`wallet::BEFORE_SEND`), so a failure before that sent nothing, and
     /// one after it is settled from the chain, never assumed lost.
     async fn start(self: &Arc<Self>, job: &Job) -> Result<()> {
         let heavy = self.heavy.lock().await;
         self.update(&job.id, |j| j.state = State::Preparing);
         let mut client = self.client.write().await;
+        // A held supply in a market whose account already holds another's needs a sub-account.
+        if job.request.held
+            && let Ok(Parsed { market, from: Some(Holder::Private(id)), .. }) = job.request.parse()
+            && client.held_account(self.config.lending, id, &market).await?.is_none()
+        {
+            client.new_held_sub(&market)?;
+        }
         let prepared = prepare(&client, self.config.lending, &job.request).await?;
-        client.create_accounts(&prepared)?;
         let client = client.downgrade();
         let expect = prepared.expect.clone();
         let state = if expect.is_private() { State::Proving } else { State::Sending };
@@ -1351,12 +1348,11 @@ impl Inner {
         let started = now_ms()?;
         let hook: SendHook = {
             let (inner, id) = (self.clone(), job.id.clone());
-            Box::new(move |hash, secrets| {
+            Box::new(move |hash| {
                 let now = now_ms().unwrap_or(started);
                 inner.update(&id, |j| {
                     j.state = State::Submitted;
                     j.tx = Some(hash.to_string());
-                    j.secrets = secrets.iter().map(|s| hex(&s.0)).collect();
                     j.sent_ms = Some(now);
                     j.proving_ms = (state == State::Proving).then(|| now.saturating_sub(started));
                 });
@@ -1385,8 +1381,7 @@ impl Inner {
     async fn resume_submitted(&self, job: &Job) -> Result<()> {
         let expect = job.expect.as_ref().context("a submitted job without its expectation")?.to_expect()?;
         let hash: HashType = job.tx.as_deref().context("a submitted job without its tx")?.parse().map_err(|e| anyhow!("bad tx hash: {e:?}"))?;
-        let secrets = job.secrets.iter().map(|s| unhex32(s).map(SharedSecretKey)).collect::<Result<_>>()?;
-        let sent = Sent { hash, secrets, submitted_ms: job.sent_ms.unwrap_or(job.since_ms), proving_ms: job.proving_ms, fee_from: None };
+        let sent = Sent { hash, submitted_ms: job.sent_ms.unwrap_or(job.since_ms), proving_ms: job.proving_ms };
         self.watch(&job.id, &expect, &sent).await
     }
 
@@ -1415,7 +1410,8 @@ impl Inner {
             if let Ok(Some((tx, block))) = found {
                 let result = {
                     let _heavy = self.heavy.lock().await;
-                    self.client.write().await.finish(expect, sent, &tx, block).await
+                    let _ = &tx;
+                    self.client.write().await.finish(expect, sent, block).await
                 };
                 self.update(id, |j| j.block = Some(block));
                 match result {

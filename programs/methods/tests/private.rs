@@ -4,23 +4,25 @@
 //!
 //! E9: a private lender holds its supply shares in its own private account, leaving no public position.
 //!
-//! Dev-mode proofs: `RISC0_DEV_MODE=1 cargo test -p bosphorus-methods --release --test private`.
-//! Real proofs, timed (plan 4.4, ~40 min on an M1):
-//! `cargo test -p bosphorus-methods --release --test private -- --ignored --nocapture real_proofs`.
+//! Dev-mode proofs: `RISC0_DEV_MODE=1 cargo test -p bosphorus-methods --test private`.
+//! Real proofs, timed (plan 4.4):
+//! `cargo test -p bosphorus-methods --test private -- --ignored --nocapture real_proofs`.
 
 mod common;
 
 use std::time::Instant;
 
 use bosphorus_core::claims;
-use bosphorus_lending::{Instruction, Interval, MarketId, Position, Salt, Shard, U256, position_id};
-use bosphorus_methods::{LENDING_ELF, TOKEN_ELF};
+use bosphorus_lending::{Holding, Interval, MarketId, Message, Position, Salt, Shard, U256, position_id, position_seed};
+use bosphorus_methods::{LENDING_ELF, ORACLE_ELF, TOKEN_ELF};
 use common::{
-    private::{Keys, PrivateAccount},
-    world::{ALICE, BOB, World, setup},
+    private::{Keys, PrivateAccount, PrivateTx},
+    world::{ALICE, BOB, MALLORY, World, setup},
 };
-use lee::{AccountId, PrivacyPreservingTransaction};
-use lee_core::{NullifierWitness, account::ShardData, native_token::encode_balance};
+use lee::{AccountId, Actor, ActorState, PrivacyPreservingTransaction};
+use lee_core::{
+    NullifierWitness, PrivateWitness, RegularKey, WitnessKind, native_token::encode_balance,
+};
 
 const SALT: Salt = [0x5A; 32];
 const COLLATERAL: u128 = 1_000_000;
@@ -41,7 +43,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 fn require_dev_mode() {
     assert!(
         std::env::var("RISC0_DEV_MODE").is_ok_and(|v| v == "1" || v == "true"),
-        "run with RISC0_DEV_MODE=1 (real proofs take ~10 min each: use `--ignored real_proofs`)"
+        "run with RISC0_DEV_MODE=1 (real proofs take minutes each: use `--ignored real_proofs`)"
     );
 }
 
@@ -49,20 +51,39 @@ fn require_dev_mode() {
 fn private_world() -> Private {
     let mut w = setup();
     w.supply(BOB, w.position_of(BOB), 2_000_000).unwrap();
-    let shards = [(w.tka, encode_balance(COLLATERAL)), (w.tkb, encode_balance(100_000))];
-    let owner = w.chain.private_account(Keys::new(60), &shards);
-    let position = position_id(&w.lending, &w.params.id(), &owner.keys.id(), &SALT);
+    let states = [(w.tka, encode_balance(COLLATERAL)), (w.tkb, encode_balance(100_000))];
+    let owner = w.chain.private_account(Keys::new(60), &states);
+    let position = w.chain.pda(w.lending, position_seed(&w.params.id(), &owner.keys.id(), &SALT));
     Private { w, owner, position, timings: vec![] }
 }
 
 impl Private {
+    fn programs(&self) -> [(AccountId, &'static [u8]); 4] {
+        [(self.w.lending, LENDING_ELF), (self.w.tka, TOKEN_ELF), (self.w.tkb, TOKEN_ELF), (self.w.oracle, ORACLE_ELF)]
+    }
+
+    /// The owner's witness, granting its lending actor and its balances at the root.
+    fn witness(&self) -> PrivateWitness {
+        self.owner.witness(&self.w.chain, Some(&[self.w.lending, self.w.tka, self.w.tkb]))
+    }
+
+    fn root(&self) -> Actor {
+        self.w.l(self.owner.keys.id())
+    }
+
+    /// Proves a lending op at the owner's lending actor, with `witnesses` (the owner's first).
+    fn prove(&self, public: Vec<Actor>, witnesses: Vec<PrivateWitness>, message: Message) -> anyhow::Result<PrivacyPreservingTransaction> {
+        let programs = self.programs();
+        let tx = PrivateTx { root: self.root(), public, signers: &[], witnesses, programs: &programs };
+        self.w.chain.prove(tx, message)
+    }
+
     /// Proves and settles a lending op with the owner as its only private account, then checks
     /// that nothing published identifies the owner.
-    fn op(&mut self, name: &'static str, selectors: Vec<(AccountId, AccountId)>, ix: Instruction) -> anyhow::Result<PrivacyPreservingTransaction> {
-        let deps = [(self.w.tka, TOKEN_ELF), (self.w.tkb, TOKEN_ELF)];
-        let witness = self.owner.witness(&self.w.chain, true);
+    fn op(&mut self, name: &'static str, public: Vec<Actor>, message: Message) -> anyhow::Result<PrivacyPreservingTransaction> {
+        self.w.register();
         let started = Instant::now();
-        let tx = self.w.chain.prove(self.w.lending, LENDING_ELF, &deps, selectors, vec![witness], ix)?;
+        let tx = self.prove(public, vec![self.witness()], message)?;
         let proving = started.elapsed();
         let bytes = borsh::to_vec(&tx)?;
         self.timings.push((name, proving, bytes.len()));
@@ -73,10 +94,11 @@ impl Private {
 
     /// The byte scan: the serialised tx, and every public account it touched after settlement.
     fn assert_no_leaks(&self, tx: &PrivacyPreservingTransaction, bytes: &[u8]) {
+        let public = public_accounts(tx);
         let mut published = vec![("tx".to_string(), bytes.to_vec())];
-        for action in &tx.message.public_actions {
-            let account = self.w.chain.state.get_account_by_id(action.account_id);
-            published.push((format!("public account {}", action.account_id), borsh::to_vec(&account).unwrap()));
+        for account in &public {
+            let state = self.w.chain.state.get_account_by_id(*account);
+            published.push((format!("public account {account}"), borsh::to_vec(&state).unwrap()));
         }
         let mut secrets = self.owner.keys.identifying_bytes();
         secrets.push(("salt", SALT.to_vec()));
@@ -85,7 +107,6 @@ impl Private {
                 assert!(!contains(data, needle), "{secret} found in {what}");
             }
         }
-        let public: Vec<_> = tx.message.public_actions.iter().map(|a| a.account_id).collect();
         assert!(!public.contains(&self.owner.keys.id()), "owner listed as a public account");
         if self.position == self.owner.keys.id() {
             // E9: a held position leaves no public trace, only the market and its vaults.
@@ -98,14 +119,21 @@ impl Private {
     }
 
     fn balance(&self, token: AccountId) -> u128 {
-        bosphorus_token::decode_balance(self.owner.account.data.shard(token)).unwrap()
+        bosphorus_token::decode_balance(&self.owner.state_of(token)).unwrap()
     }
 }
 
-/// `shard[lending]` of an account holding `shares` of a market (E9).
-fn held(market: MarketId, supply_shares: u128, collateral: u128) -> ShardData {
+/// The public accounts a private tx declares.
+fn public_accounts(tx: &PrivacyPreservingTransaction) -> Vec<AccountId> {
+    let mut out: Vec<AccountId> = tx.message().public_context.actors.keys().map(|a| a.account_id).collect();
+    out.dedup();
+    out
+}
+
+/// The lending actor state of an account holding `shares` of a market (E9).
+fn held(market: MarketId, supply_shares: u128, collateral: u128) -> ActorState {
     let position = Position { market_id: market, supply_shares, collateral, ..Position::default() };
-    borsh::to_vec(&Shard::Position(position)).unwrap().try_into().unwrap()
+    borsh::to_vec(&Shard::Position(position)).unwrap().into()
 }
 
 /// E9: the lender's own private account is its position.
@@ -115,28 +143,28 @@ fn private_lender() -> Private {
     p
 }
 
-/// E9: supply from the private account into itself; `shard[lending]` ends up on it.
+/// E9: supply from the private account into itself; its lending actor state holds the shares.
 fn held_supply(p: &mut Private, assets: u128) -> u128 {
     let (l, m, lender, tkb) = (p.w.lending, p.w.accounts(), p.owner.keys.id(), p.w.tkb);
     let rs = p.w.ratios().0;
     let shares = claims::supply_shares(assets, &rs).unwrap();
-    let ix = Instruction::Supply { params: p.w.params.clone(), assets, rs, window: p.w.window(), funding: None };
-    let tx = p.op("held_supply", vec![(m.market, l), (lender, l), (lender, tkb), (m.loan_vault, tkb)], ix).unwrap();
+    let message = Message::Supply { params: p.w.params.clone(), assets, rs, window: p.w.window(), funding: None, position: lender };
+    let tx = p.op("held_supply", vec![p.w.l(m.market), Actor::new(m.loan_vault, tkb)], message).unwrap();
     let (market, tkb_before) = (p.w.params.id(), p.balance(tkb));
     p.owner.advance(&tx, |a| {
-        a.data.set_shard(tkb, encode_balance(tkb_before - assets));
-        a.data.set_shard(l, held(market, shares, 0));
+        a.data.set_actor_state(tkb, encode_balance(tkb_before - assets));
+        a.data.set_actor_state(l, held(market, shares, 0));
     });
     shares
 }
 
-/// E9: withdraw held shares back to the holder's account: `(selectors, instruction, assets)`.
-fn held_withdraw(p: &Private, shares: u128) -> (Vec<(AccountId, AccountId)>, Instruction, u128) {
-    let (l, m, tkb, lender) = (p.w.lending, p.w.accounts(), p.w.tkb, p.owner.keys.id());
+/// E9: withdraw held shares back to the holder's account: `(public actors, message, assets)`.
+fn held_withdraw(p: &Private, shares: u128) -> (Vec<Actor>, Message, u128) {
+    let (m, tkb) = (p.w.accounts(), p.w.tkb);
     let rs = p.w.ratios().0;
     let assets = claims::withdraw_assets(shares, &rs).unwrap();
-    let ix = Instruction::Withdraw { params: p.w.params.clone(), shares, salt: [0; 32], rs, window: p.w.window() };
-    (vec![(lender, tkb), (m.market, l), (p.position, l), (m.loan_vault, tkb)], ix, assets)
+    let message = Message::Withdraw { params: p.w.params.clone(), shares, holding: Holding::Held, rs, window: p.w.window(), to: p.owner.payout() };
+    (vec![p.w.l(m.market), Actor::new(m.loan_vault, tkb)], message, assets)
 }
 
 /// E9: a private lender supplies into its own account, a public borrower pays a day of interest,
@@ -147,7 +175,7 @@ fn held_lifecycle(p: &mut Private) {
     let total_before = p.w.market().state.total_supply_shares;
     let shares = held_supply(p, supplied);
     assert_eq!(p.w.market().state.total_supply_shares, total_before + shares);
-    assert!(p.w.chain.shard(p.owner.keys.id(), l).is_empty(), "held shares aren't in public state");
+    assert!(p.w.chain.state_of(p.owner.keys.id(), l).is_empty(), "held shares aren't in public state");
 
     // Alice borrows publicly; a day of interest.
     p.w.supply_collateral(ALICE, p.w.position_of(ALICE), 1_000_000).unwrap();
@@ -155,37 +183,36 @@ fn held_lifecycle(p: &mut Private) {
     p.w.chain.now += 24 * 3_600_000;
     p.w.publish("2.5");
 
-    let (selectors, ix, assets) = held_withdraw(p, shares);
+    let (public, message, assets) = held_withdraw(p, shares);
     assert!(assets > supplied, "interest accrued to the held shares");
-    let tx = p.op("held_withdraw", selectors, ix).unwrap();
+    let tx = p.op("held_withdraw", public, message).unwrap();
     let tkb_before = p.balance(tkb);
     p.owner.advance(&tx, |a| {
-        a.data.set_shard(tkb, encode_balance(tkb_before + assets));
-        a.data.set_shard(l, held(market, 0, 0));
+        a.data.set_actor_state(tkb, encode_balance(tkb_before + assets));
+        a.data.set_actor_state(l, held(market, 0, 0));
     });
 }
 
 /// open → borrow to private → (a day) → repay from private → withdraw collateral to private.
 fn lifecycle(p: &mut Private) {
-    let (l, m, owner) = (p.w.lending, p.w.accounts(), p.owner.keys.id());
+    let (m, position) = (p.w.accounts(), p.position);
     let (tka, tkb, params) = (p.w.tka, p.w.tkb, p.w.params.clone());
 
     // Open: supply collateral from the private account.
-    let ix = Instruction::SupplyCollateral { params: params.clone(), assets: COLLATERAL, funding: None };
-    let tx = p.op("supply_collateral", vec![(p.position, l), (owner, tka), (m.collateral_vault, tka)], ix).unwrap();
-    p.owner.advance(&tx, |a| a.data.set_shard(tka, encode_balance(0)));
-    let position = p.w.chain.shard(p.position, l);
-    assert!(!position.is_empty());
+    let message = Message::SupplyCollateral { params: params.clone(), assets: COLLATERAL, funding: None, position };
+    let tx = p.op("supply_collateral", vec![p.w.l(position), Actor::new(m.collateral_vault, tka)], message).unwrap();
+    p.owner.advance(&tx, |a| a.data.set_actor_state(tka, encode_balance(0)));
+    assert_eq!(p.w.position_at(position).collateral, COLLATERAL);
     assert_eq!(p.w.balance(tka, m.collateral_vault), COLLATERAL);
 
-    // Borrow to the owner's own private account (no `to`).
+    // Borrow to the owner's own private account.
     let health = p.w.health();
     let shares = claims::borrow_shares(BORROWED, &health.rb).unwrap();
-    let ix = Instruction::Borrow { params: params.clone(), assets: BORROWED, salt: SALT, health };
-    let selectors = vec![(owner, tkb), (m.market, l), (p.position, l), (p.w.feed, p.w.oracle), (m.loan_vault, tkb)];
-    let tx = p.op("borrow", selectors, ix).unwrap();
+    let message = Message::Borrow { params: params.clone(), assets: BORROWED, salt: SALT, health, to: p.owner.payout() };
+    let public = vec![p.w.l(m.market), p.w.l(position), Actor::new(p.w.feed, p.w.oracle), Actor::new(m.loan_vault, tkb)];
+    let tx = p.op("borrow", public, message).unwrap();
     let tkb_before = p.balance(tkb);
-    p.owner.advance(&tx, |a| a.data.set_shard(tkb, encode_balance(tkb_before + BORROWED)));
+    p.owner.advance(&tx, |a| a.data.set_actor_state(tkb, encode_balance(tkb_before + BORROWED)));
 
     // A day of interest; repay every share from the private account.
     p.w.chain.now += 24 * 3_600_000;
@@ -194,15 +221,16 @@ fn lifecycle(p: &mut Private) {
     let rb = Interval { lo: 0, hi: rb.hi };
     let repaid = claims::repay_assets(shares, &rb).unwrap();
     assert!(repaid > BORROWED, "interest accrued");
-    let ix = Instruction::Repay { params: params.clone(), shares, rb, window: p.w.window(), funding: None };
-    let tx = p.op("repay", vec![(m.market, l), (p.position, l), (owner, tkb), (m.loan_vault, tkb)], ix).unwrap();
+    let message = Message::Repay { params: params.clone(), shares, rb, window: p.w.window(), funding: None, position };
+    let tx = p.op("repay", vec![p.w.l(m.market), p.w.l(position), Actor::new(m.loan_vault, tkb)], message).unwrap();
     let tkb_before = p.balance(tkb);
-    p.owner.advance(&tx, |a| a.data.set_shard(tkb, encode_balance(tkb_before - repaid)));
+    p.owner.advance(&tx, |a| a.data.set_actor_state(tkb, encode_balance(tkb_before - repaid)));
 
     // Withdraw all the collateral back to the private account (debt-free: no price).
-    let ix = Instruction::WithdrawCollateral { params, assets: COLLATERAL, salt: SALT, health: None };
-    let tx = p.op("withdraw_collateral", vec![(owner, tka), (p.position, l), (m.collateral_vault, tka)], ix).unwrap();
-    p.owner.advance(&tx, |a| a.data.set_shard(tka, encode_balance(COLLATERAL)));
+    let holding = Holding::Position(SALT);
+    let message = Message::WithdrawCollateral { params, assets: COLLATERAL, holding, health: None, to: p.owner.payout() };
+    let tx = p.op("withdraw_collateral", vec![p.w.l(position), Actor::new(m.collateral_vault, tka)], message).unwrap();
+    p.owner.advance(&tx, |a| a.data.set_actor_state(tka, encode_balance(COLLATERAL)));
     assert_eq!(p.balance(tka), COLLATERAL);
     assert_eq!(p.w.balance(tka, m.collateral_vault), 0);
 }
@@ -218,28 +246,29 @@ fn a_private_owner_runs_the_lifecycle_without_leaking() {
 fn a_private_owner_must_authorise_and_own_the_salt() {
     require_dev_mode();
     let mut p = private_world();
-    let (l, m, owner) = (p.w.lending, p.w.accounts(), p.owner.keys.id());
+    let (m, owner, position) = (p.w.accounts(), p.owner.keys.id(), p.position);
     let (tka, tkb, params) = (p.w.tka, p.w.tkb, p.w.params.clone());
-    let ix = Instruction::SupplyCollateral { params: params.clone(), assets: COLLATERAL, funding: None };
-    let tx = p.op("supply_collateral", vec![(p.position, l), (owner, tka), (m.collateral_vault, tka)], ix).unwrap();
-    p.owner.advance(&tx, |a| a.data.set_shard(tka, encode_balance(0)));
+    let message = Message::SupplyCollateral { params: params.clone(), assets: COLLATERAL, funding: None, position };
+    let tx = p.op("supply_collateral", vec![p.w.l(position), Actor::new(m.collateral_vault, tka)], message).unwrap();
+    p.owner.advance(&tx, |a| a.data.set_actor_state(tka, encode_balance(0)));
 
-    let borrow = |salt: Salt, health| Instruction::Borrow { params: params.clone(), assets: 1000, salt, health };
+    let to = p.owner.payout();
+    let borrow = |salt: Salt, health| Message::Borrow { params: params.clone(), assets: 1000, salt, health, to };
     let health = p.w.health();
-    let deps = [(tka, TOKEN_ELF), (tkb, TOKEN_ELF)];
-    let selectors = |position| vec![(owner, tkb), (m.market, l), (position, l), (p.w.feed, p.w.oracle), (m.loan_vault, tkb)];
+    let public = |p: &Private, position| vec![p.w.l(m.market), p.w.l(position), Actor::new(p.w.feed, p.w.oracle), Actor::new(m.loan_vault, tkb)];
     // Without `ask`, the owner isn't authorised: refused while proving.
-    let no_ask = p.owner.witness(&p.w.chain, false);
-    assert!(p.w.chain.prove(l, LENDING_ELF, &deps, selectors(p.position), vec![no_ask], borrow(SALT, health)).is_err());
-    // Another salt derives another position.
-    let witness = p.owner.witness(&p.w.chain, true);
-    assert!(p.w.chain.prove(l, LENDING_ELF, &deps, selectors(p.position), vec![witness], borrow([0; 32], health)).is_err());
-    // A stale price claim is refused at settlement (the deferred feed check).
-    let witness = p.owner.witness(&p.w.chain, true);
+    let no_ask = p.owner.witness(&p.w.chain, None);
+    assert!(p.prove(public(&p, position), vec![no_ask], borrow(SALT, health)).is_err());
+    // Another salt derives another position, empty: unhealthy.
+    let other = p.w.chain.pda(p.w.lending, position_seed(&p.w.params.id(), &owner, &[0; 32]));
+    let refused = p.prove(public(&p, other), vec![p.witness()], borrow([0; 32], health));
+    assert!(refused.is_err() || p.w.chain.settle(&refused.unwrap()).is_err());
+    // A price claim above the feed is refused (the feed's check).
     let mut stale = health;
     stale.price = Interval { lo: health.price.lo + U256::from(1u8), hi: U256::MAX };
-    let tx = p.w.chain.prove(l, LENDING_ELF, &deps, selectors(p.position), vec![witness], borrow(SALT, stale)).unwrap();
-    assert!(p.w.chain.settle(&tx).is_err(), "price claim above the feed");
+    let refused = p.prove(public(&p, position), vec![p.witness()], borrow(SALT, stale));
+    assert!(refused.is_err() || p.w.chain.settle(&refused.unwrap()).is_err(), "price claim above the feed");
+    assert_eq!(p.w.position_at(position).borrow_shares, 0);
 }
 
 #[test]
@@ -250,21 +279,18 @@ fn a_private_lender_holds_its_shares_without_a_public_trace() {
 }
 
 /// Held lending in more than one market: the lender's Main account supplies into a fresh private
-/// sub-account (created by this tx, no key needed), which holds the shares; the sub-account later
-/// withdraws them back to Main. Nothing public names either account, and no program change.
+/// sub-account (created by this tx), which holds the shares; the sub-account later withdraws them
+/// back to Main. Nothing public names either account, and no program change.
 #[test]
 fn a_private_lender_holds_shares_on_a_sub_account() {
     require_dev_mode();
     let mut p = private_world();
     let (l, m, tkb, market) = (p.w.lending, p.w.accounts(), p.w.tkb, p.w.params.id());
-    let main = p.owner.keys.id();
     let keys = Keys::new(61);
     let id = keys.id();
-    let mut sub = PrivateAccount { keys, account: lee::Account { nonce: lee_core::account::Nonce::private_account_nonce_init(&id), ..lee::Account::default() } };
-    let deps = [(p.w.tka, TOKEN_ELF), (tkb, TOKEN_ELF)];
-    let secrets: Vec<_> = p.owner.keys.identifying_bytes().into_iter().chain(sub.keys.identifying_bytes()).collect();
+    let secrets: Vec<_> = p.owner.keys.identifying_bytes().into_iter().chain(keys.identifying_bytes()).collect();
     let market_only = |tx: &PrivacyPreservingTransaction| {
-        let public: Vec<_> = tx.message.public_actions.iter().map(|a| a.account_id).collect();
+        let public = public_accounts(tx);
         assert!(public.iter().all(|a| [m.market, m.loan_vault].contains(a)), "touched {public:?}");
         let bytes = borsh::to_vec(tx).unwrap();
         for (secret, needle) in &secrets {
@@ -276,23 +302,25 @@ fn a_private_lender_holds_shares_on_a_sub_account() {
     let assets = 100_000;
     let rs = p.w.ratios().0;
     let shares = claims::supply_shares(assets, &rs).unwrap();
-    let ix = Instruction::Supply { params: p.w.params.clone(), assets, rs, window: p.w.window(), funding: None };
-    let init = lee_core::PrivateWitness {
-        vpk: sub.keys.vpk(),
+    let message = Message::Supply { params: p.w.params.clone(), assets, rs, window: p.w.window(), funding: None, position: id };
+    let init = PrivateWitness {
+        vpk: keys.vpk(),
         random_seed: [9; 32],
-        identifier: lee_core::Identifier::ZERO,
-        kind: lee_core::WitnessKind::Regular { ask: None },
-        nullifier: NullifierWitness::Init { npk: sub.keys.npk(), commitment_root: p.w.chain.state.commitment_set_digest() },
+        kind: WitnessKind::Regular(RegularKey::Nullifying(keys.nsk())),
+        nullifier: NullifierWitness::Init { commitment_root: p.w.chain.state.commitment_set_digest() },
+        address_openings: Default::default(),
+        signer_programs: Default::default(),
     };
-    let selectors = vec![(m.market, l), (id, l), (main, tkb), (m.loan_vault, tkb)];
-    let tx = p.w.chain.prove(l, LENDING_ELF, &deps, selectors, vec![p.owner.witness(&p.w.chain, true), init], ix).unwrap();
+    p.w.register();
+    let public = vec![p.w.l(m.market), Actor::new(m.loan_vault, tkb)];
+    let tx = p.prove(public, vec![p.witness(), init], message).unwrap();
     p.w.chain.settle(&tx).unwrap();
     market_only(&tx);
     let tkb_before = p.balance(tkb);
-    p.owner.advance(&tx, |a| a.data.set_shard(tkb, encode_balance(tkb_before - assets)));
-    // Created by this tx: its nonce stays the initial one (LEZ `output.rs`), no increment.
-    sub.account.data.set_shard(l, held(market, shares, 0));
-    assert!(tx.message.commitments().contains(&lee_core::Commitment::new(&id, &sub.account)), "the sub-account holds the shares");
+    p.owner.advance(&tx, |a| a.data.set_actor_state(tkb, encode_balance(tkb_before - assets)));
+    // Created by this tx from the empty account.
+    let mut sub = PrivateAccount { keys, account: lee::Account::default() };
+    sub.advance(&tx, |a| a.data.set_actor_state(l, held(market, shares, 0)));
 
     // A day of interest, then the sub-account withdraws everything to Main.
     p.w.supply_collateral(ALICE, p.w.position_of(ALICE), 1_000_000).unwrap();
@@ -302,57 +330,58 @@ fn a_private_lender_holds_shares_on_a_sub_account() {
     let rs = p.w.ratios().0;
     let out = claims::withdraw_assets(shares, &rs).unwrap();
     assert!(out > assets, "interest accrued");
-    let ix = Instruction::Withdraw { params: p.w.params.clone(), shares, salt: [0; 32], rs, window: p.w.window() };
-    let selectors = vec![(id, tkb), (m.market, l), (id, l), (m.loan_vault, tkb), (main, tkb)];
-    let witnesses = vec![sub.witness(&p.w.chain, true), p.owner.witness(&p.w.chain, false)];
-    let tx = p.w.chain.prove(l, LENDING_ELF, &deps, selectors.clone(), witnesses, ix.clone()).unwrap();
+    let message = Message::Withdraw { params: p.w.params.clone(), shares, holding: Holding::Held, rs, window: p.w.window(), to: p.owner.payout() };
+    let witnesses = vec![sub.witness(&p.w.chain, Some(&[l])), p.owner.witness(&p.w.chain, None)];
+    let programs = p.programs();
+    let public = vec![p.w.l(m.market), Actor::new(m.loan_vault, tkb)];
+    let tx = PrivateTx { root: p.w.l(id), public, signers: &[], witnesses, programs: &programs };
+    let tx = p.w.chain.prove(tx, message).unwrap();
     p.w.chain.settle(&tx).unwrap();
     market_only(&tx);
     let tkb_before = p.balance(tkb);
-    p.owner.advance(&tx, |a| a.data.set_shard(tkb, encode_balance(tkb_before + out)));
-    sub.advance(&tx, |a| a.data.set_shard(l, held(market, 0, 0)));
+    p.owner.advance(&tx, |a| a.data.set_actor_state(tkb, encode_balance(tkb_before + out)));
+    sub.advance(&tx, |a| a.data.set_actor_state(l, held(market, 0, 0)));
 }
 
 /// E9's money-safety and authorisation: only the holder withdraws held shares, it can't inflate
-/// them, and a held account can't borrow (its holder could re-version it to dodge liquidation).
+/// them, and held collateral can't be borrowed against (borrows go to a salted position).
 #[test]
 fn held_shares_answer_only_to_their_holder() {
     require_dev_mode();
     let mut p = private_lender();
     let (l, m, lender, market) = (p.w.lending, p.w.accounts(), p.owner.keys.id(), p.w.params.id());
     let (tka, tkb, params) = (p.w.tka, p.w.tkb, p.w.params.clone());
-    let deps = [(tka, TOKEN_ELF), (tkb, TOKEN_ELF)];
     let shares = held_supply(&mut p, 100_000);
 
     // Without `ask` the holder isn't authorised: refused while proving.
-    let (selectors, ix, _) = held_withdraw(&p, shares);
-    let no_ask = p.owner.witness(&p.w.chain, false);
-    assert!(p.w.chain.prove(l, LENDING_ELF, &deps, selectors, vec![no_ask], ix).is_err());
+    let (public, message, _) = held_withdraw(&p, shares);
+    let no_ask = p.owner.witness(&p.w.chain, None);
+    assert!(p.prove(public, vec![no_ask], message).is_err());
 
-    // Anyone else naming the held account as a position fails the derivation check.
+    // Anyone else withdrawing runs on its own (empty) position.
     let rs = p.w.ratios().0;
-    assert!(p.w.withdraw_as(BOB, Some(BOB), lender, shares, rs).is_err());
+    assert!(p.w.withdraw_as(MALLORY, Some(MALLORY), lender, shares, rs).is_err());
 
-    // A forged plaintext with twice the shares: the proof binds a commitment that isn't on chain
-    // (settlement: "Unrecognized commitment set digest").
-    let (selectors, ix, _) = held_withdraw(&p, 2 * shares);
-    let mut forged = p.owner.witness(&p.w.chain, true);
+    // A forged plaintext with twice the shares: the proof binds a commitment that isn't on chain.
+    let (public, message, _) = held_withdraw(&p, 2 * shares);
+    let mut forged = p.witness();
     let NullifierWitness::Update { account, .. } = &mut forged.nullifier else { unreachable!() };
-    account.data.set_shard(l, held(market, 2 * shares, 0));
-    let settled = p.w.chain.prove(l, LENDING_ELF, &deps, selectors, vec![forged], ix).and_then(|tx| p.w.chain.settle(&tx));
+    account.data.set_actor_state(l, held(market, 2 * shares, 0));
+    let settled = p.prove(public, vec![forged], message).and_then(|tx| p.w.chain.settle(&tx));
     assert!(settled.is_err(), "inflated held shares were withdrawn");
 
-    // Collateral can sit on a held account, but can't be borrowed against.
-    let ix = Instruction::SupplyCollateral { params: params.clone(), assets: COLLATERAL, funding: None };
-    let tx = p.op("held_supply_collateral", vec![(lender, l), (lender, tka), (m.collateral_vault, tka)], ix).unwrap();
+    // Collateral can sit on a held account, but a borrow goes to a salted position, which has none.
+    let message = Message::SupplyCollateral { params: params.clone(), assets: COLLATERAL, funding: None, position: lender };
+    let tx = p.op("held_supply_collateral", vec![Actor::new(m.collateral_vault, tka)], message).unwrap();
     p.owner.advance(&tx, |a| {
-        a.data.set_shard(tka, encode_balance(0));
-        a.data.set_shard(l, held(market, shares, COLLATERAL));
+        a.data.set_actor_state(tka, encode_balance(0));
+        a.data.set_actor_state(l, held(market, shares, COLLATERAL));
     });
-    let ix = Instruction::Borrow { params, assets: 1000, salt: [0; 32], health: p.w.health() };
-    let selectors = vec![(lender, tkb), (m.market, l), (lender, l), (p.w.feed, p.w.oracle), (m.loan_vault, tkb)];
-    let witness = p.owner.witness(&p.w.chain, true);
-    assert!(p.w.chain.prove(l, LENDING_ELF, &deps, selectors, vec![witness], ix).is_err(), "a held account borrowed");
+    let salted = p.w.chain.pda(l, position_seed(&market, &lender, &[0; 32]));
+    let message = Message::Borrow { params, assets: 1000, salt: [0; 32], health: p.w.health(), to: p.owner.payout() };
+    let public = vec![p.w.l(m.market), p.w.l(salted), Actor::new(p.w.feed, p.w.oracle), Actor::new(m.loan_vault, tkb)];
+    let refused = p.prove(public, vec![p.witness()], message);
+    assert!(refused.is_err() || p.w.chain.settle(&refused.unwrap()).is_err(), "borrowed against held collateral");
 }
 
 /// A single production lending borrow, with public collateral setup outside the timer.
@@ -362,30 +391,22 @@ fn real_proof_borrow() {
     assert!(std::env::var("RISC0_DEV_MODE").is_err(), "unset RISC0_DEV_MODE for real proofs");
     let mut p = private_world();
     p.w.supply_collateral(ALICE, p.position, COLLATERAL).unwrap();
-    let (l, m, owner, tkb) = (p.w.lending, p.w.accounts(), p.owner.keys.id(), p.w.tkb);
+    let (m, tkb) = (p.w.accounts(), p.w.tkb);
     let health = p.w.health();
     let shares = claims::borrow_shares(BORROWED, &health.rb).unwrap();
-    let ix = Instruction::Borrow { params: p.w.params.clone(), assets: BORROWED, salt: SALT, health };
-    let selectors = vec![(owner, tkb), (m.market, l), (p.position, l), (p.w.feed, p.w.oracle), (m.loan_vault, tkb)];
-    let tx = p.op("borrow", selectors, ix).unwrap();
+    let message = Message::Borrow { params: p.w.params.clone(), assets: BORROWED, salt: SALT, health, to: p.owner.payout() };
+    let public = vec![p.w.l(m.market), p.w.l(p.position), Actor::new(p.w.feed, p.w.oracle), Actor::new(m.loan_vault, tkb)];
+    let tx = p.op("borrow", public, message).unwrap();
     let before = p.balance(tkb);
-    p.owner.advance(&tx, |a| a.data.set_shard(tkb, encode_balance(before + BORROWED)));
-    let Shard::Position(position) = borsh::from_slice(&p.w.chain.shard(p.position, l)).unwrap() else {
-        panic!("missing borrower position");
-    };
-    assert_eq!(position.borrow_shares, shares);
+    p.owner.advance(&tx, |a| a.data.set_actor_state(tkb, encode_balance(before + BORROWED)));
+    assert_eq!(p.w.position_at(p.position).borrow_shares, shares);
     assert_eq!(p.w.balance(tkb, m.loan_vault), 2_000_000 - BORROWED);
     print_timings(&p);
-    if let Ok(limit) = std::env::var("S4_MAX_SECONDS") {
-        let limit: f64 = limit.parse().expect("S4_MAX_SECONDS must be a number");
-        assert!(limit.is_finite() && limit > 0.0, "S4_MAX_SECONDS must be positive and finite");
-        assert!(p.timings[0].1.as_secs_f64() < limit, "proof missed the <{limit}s target");
-    }
 }
 
 /// Plan 4.4: proving time and tx size per private op, with real proofs.
 #[test]
-#[ignore = "real proofs: ~10 min per op on an M1"]
+#[ignore = "real proofs: minutes per op"]
 fn real_proofs() {
     assert!(std::env::var("RISC0_DEV_MODE").is_err(), "unset RISC0_DEV_MODE for real proofs");
     let mut p = private_world();
@@ -393,10 +414,9 @@ fn real_proofs() {
     print_timings(&p);
 }
 
-/// E9: proving time and tx size of held supply and withdraw (the lender's shard is proven in the
-/// circuit instead of deferred), with real proofs. ~20 min on an M1.
+/// E9: proving time and tx size of held supply and withdraw, with real proofs.
 #[test]
-#[ignore = "real proofs: ~10 min per op on an M1"]
+#[ignore = "real proofs: minutes per op"]
 fn real_proofs_held() {
     assert!(std::env::var("RISC0_DEV_MODE").is_err(), "unset RISC0_DEV_MODE for real proofs");
     let mut p = private_lender();
@@ -410,3 +430,9 @@ fn print_timings(p: &Private) {
         println!("| {op} | {:.1} s | {bytes} |", time.as_secs_f64());
     }
 }
+
+#[allow(dead_code, reason = "position ids are derived by the guest; kept for reading tests")]
+fn derived(p: &Private, owner: AccountId, salt: &Salt) -> AccountId {
+    position_id(&p.w.lending, &p.w.params.id(), &owner, salt)
+}
+

@@ -20,13 +20,13 @@ case $NETWORK in
 esac
 STATE=${STATE:-$PWD/.$NETWORK}
 export LEE_WALLET_HOME_DIR=${LEE_WALLET_HOME_DIR:-$STATE/phase5-wallet}
-export SUPPRESS_VERBOSE_PRINTS=1
+export SUPPRESS_VERBOSE_PRINTS=1 LEE_WALLET_PASSWORD=
 DEPLOY_ENV=$STATE/deploy.env
 LOGS=$STATE/logs
 MEASURE=$LOGS/measure.log
 mkdir -p "$LOGS"
 
-W=${WALLET:-$HOME/Work/logos-execution-zone/target/release/wallet}
+W=${WALLET:-$HOME/Work/lez-v0.4.1/target/release/wallet}
 BOS_BIN=${BOS:-$PWD/target/release/bos}
 KEEPER_BIN=${KEEPER_BIN:-$PWD/target/release/bos-keeper}
 

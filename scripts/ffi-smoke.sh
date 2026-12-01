@@ -12,7 +12,7 @@ source "$DEPLOY_ENV"
 [[ -n "${LENDING:-}" ]] || { echo "no LENDING in $DEPLOY_ENV: deploy first" >&2; exit 1; }
 
 step "build libbosphorus_ffi"
-cargo build --release -p bosphorus-ffi
+cargo build --release -p bosphorus-ffi ${FFI_FLAGS:-}
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 cc -std=c11 -Wall -Wextra -Werror -I ffi scripts/ffi-smoke.c -L target/release -lbosphorus_ffi \

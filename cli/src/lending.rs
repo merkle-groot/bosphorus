@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use bosphorus_client::{
     Client, Holder,
     lending::{
-        ClaimConfig, Instruction, IrmParams, MarketId, MarketParams, On, Owner, Scanner, market_id_hex, market_status,
+        ClaimConfig, IrmParams, Message, MarketId, MarketParams, On, Owner, Scanner, market_id_hex, market_status,
         now_ms, parse_market_id, position_status,
     },
 };
@@ -120,7 +120,8 @@ pub enum Admin {
         #[arg(long)]
         payer: Option<Holder>,
     },
-    /// Let markets use assets running the bytecode of program `of` (e.g. a token instance).
+    /// Let markets use the asset (or pool) instance `of`, after checking it runs this build's
+    /// bytecode behind an immutable header (findings F1).
     EnableAsset {
         #[arg(long)]
         lending: Holder,
@@ -374,7 +375,7 @@ async fn ix_admin(
     client: &Client,
     lending: Holder,
     admin: Holder,
-    ix: Instruction,
+    ix: Message,
     p: Option<Holder>,
 ) -> Result<bosphorus_client::lending::LendingConfig> {
     client.lending_admin(lending.id(), public(admin)?, ix, payer(p)).await
@@ -388,20 +389,23 @@ pub async fn admin(client: &Client, cmd: Admin) -> Result<()> {
             println!("{:?}", client.lending_config(lending.id()).await?);
         }
         Admin::EnableLltv { lending, admin, lltv, payer } => {
-            let config = ix_admin(client, lending, admin, Instruction::EnableLltv { lltv }, payer).await?;
+            let config = ix_admin(client, lending, admin, Message::EnableLltv { lltv }, payer).await?;
             println!("lltvs {:?}", config.enabled_lltvs.iter().map(|l| format_wad(*l, 4)).collect::<Vec<_>>());
         }
         Admin::EnableIrm { lending, admin, irm, payer } => {
-            let config = ix_admin(client, lending, admin, Instruction::EnableIrm { irm: irm.params() }, payer).await?;
+            let config = ix_admin(client, lending, admin, Message::EnableIrm { irm: irm.params() }, payer).await?;
             println!("{} IRMs enabled", config.enabled_irms.len());
         }
         Admin::EnableAsset { lending, admin, of, payer } => {
-            let image_id = client.header(of.id()).await?.image_id;
-            let config = ix_admin(client, lending, admin, Instruction::EnableAsset { image_id }, payer).await?;
-            println!("{} asset bytecodes enabled", config.enabled_assets.len());
+            let header = client.header(of.id()).await?;
+            anyhow::ensure!(header.immutable, "{of}'s header can still be updated");
+            let ours = [bosphorus_client::TOKEN_ELF, bosphorus_client::POOL_ELF].map(bosphorus_client::image_id);
+            anyhow::ensure!(ours.iter().any(|id| id.as_ref().is_ok_and(|id| *id == header.image_id)), "{of} runs bytecode that isn't this build's token or pool");
+            let config = ix_admin(client, lending, admin, Message::EnableAsset { asset: of.id() }, payer).await?;
+            println!("{} assets enabled", config.enabled_assets.len());
         }
         Admin::SetFeeRecipient { lending, admin, fee_recipient, payer } => {
-            let ix = Instruction::SetFeeRecipient { fee_recipient: fee_recipient.id() };
+            let ix = Message::SetFeeRecipient { fee_recipient: fee_recipient.id() };
             let config = ix_admin(client, lending, admin, ix, payer).await?;
             println!("fee recipient {}", config.fee_recipient);
         }
@@ -419,8 +423,8 @@ pub async fn admin(client: &Client, cmd: Admin) -> Result<()> {
             for irm in &config.enabled_irms {
                 println!("irm {}", describe_irm(irm));
             }
-            for image_id in &config.enabled_assets {
-                println!("asset bytecode {}", bosphorus_client::hex_id(image_id));
+            for asset in &config.enabled_assets {
+                println!("asset {asset}");
             }
         }
     }

@@ -70,6 +70,9 @@ LENDER=$(new_account private Private)
 BORROWER=$(new_account private Private)
 RECIPIENT=$(new_account public Public)
 "$W" auth-transfer send --from "$PAYER" --to "$DEPOSITOR" --amount 30000000 < /dev/null > /dev/null
+# LEZ v0.4 charges private txs: the lender and the borrower pay theirs from private native LEZ.
+"$W" auth-transfer send --from "$PAYER" --to "$LENDER" --amount 1000000000 < /dev/null > /dev/null
+"$W" auth-transfer send --from "$PAYER" --to "$BORROWER" --amount 1000000000 < /dev/null > /dev/null
 bos token mint --token "$TKB" --authority "$PAYER" --to "$DEPOSITOR" --amount 6000000000 --payer "$PAYER" > /dev/null
 bos token mint --token "$TKA" --authority "$PAYER" --to "$DEPOSITOR" --amount 2000000000 --payer "$PAYER" > /dev/null
 START=$(last_block)

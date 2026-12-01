@@ -1,39 +1,43 @@
-//! `token`: a fungible token for LEZ v0.3.1, shaped like the native token (design §2.1).
+//! `token`: a fungible token for LEZ v0.4, shaped like the native token (design §2.1).
 //!
 //! One program instance per asset; the instance's header address is the token's identity.
-//! Balances live in `shard[token] = u128 LE` on the holder's own account, with the native
-//! codec (`0` ⇒ empty shard), so private accounts hold them with no extra work.
+//! Balances are this program's actor state on the holder's own account, `u128 LE` with the native
+//! codec (`0` ⇒ empty state), so private accounts hold them with no extra work.
+//!
+//! The first three message variants are borsh-identical to `lee_core::native_token::Message`, so a
+//! caller moves the native token and any instance with the same bytes: `Transfer` debits the
+//! authorised receiver and credits `to` by an async `Credit`, which only this program may send.
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use lee_core::{
-    account::{AccountId, ProgramShardSelector},
-    program::{ChainedCall, PdaSeed},
+    account::{AccountId, Actor},
+    program::{PdaSeed, SyncMessage},
 };
 use risc0_zkvm::sha::{Impl, Sha256 as _};
 
 pub use lee_core::native_token::{decode_balance, encode_balance};
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Instruction {
-    /// Variant 0, borsh-identical to the native `Transfer`. Accounts: `[from, to]`.
-    /// `from` must be authorised: a signer, or a PDA of the caller passed via `pda_seeds`.
-    Transfer { amount: u128 },
-    /// Accounts: `[instance, config]`. `instance` is this program's own header account and must
-    /// sign, so only whoever created the header can initialise it (no front-running).
-    Init { mint_authority: AccountId, decimals: u8 },
-    /// Accounts: `[authority, config, to]`. `authority` signs; the config's apply checks it.
-    Mint { amount: u128 },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Effect {
-    Debit(u128),
+pub enum Message {
+    /// At `(from, token)`, which must be authorised: a signer, a private account with its `ask`,
+    /// or a PDA of the sender's program (`pda_seeds`).
+    Transfer { to: AccountId, amount: u128 },
+    /// At `(to, token)`, from this program only.
     Credit(u128),
-    Init(Config),
-    Mint { authority: AccountId, amount: u128 },
+    /// Replies the receiver's state to its sender, as the native token does.
+    ReadState,
+    /// At `(instance, token)`: the instance's own header account, which must sign, so only whoever
+    /// created the header can initialise it (no front-running). Writes the config.
+    Init { mint_authority: AccountId, decimals: u8 },
+    /// At `(authority, token)`, which must be authorised; the config checks it's the mint authority.
+    Mint { to: AccountId, amount: u128 },
+    /// At the config, from this program: write once, from the instance's header.
+    InitConfig(Config),
+    /// At the config, from this program: `authority` mints `amount` to `to`.
+    MintBy { authority: AccountId, to: AccountId, amount: u128 },
 }
 
-/// Lives in `PDA(instance, config_seed())`.
+/// Lives in `(config_id(instance), token)`.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Config {
     pub mint_authority: AccountId,
@@ -50,19 +54,12 @@ pub fn config_id(token: &AccountId) -> AccountId {
     AccountId::for_public_pda(token, &config_seed())
 }
 
-/// A chained transfer out of an account the caller holds under `seed`; the custom-token twin of
-/// `lee_core::native_token::custody_transfer`.
-pub fn custody_transfer(
-    token: AccountId,
-    from: AccountId,
-    seed: PdaSeed,
-    to: AccountId,
-    amount: u128,
-) -> ChainedCall {
-    ChainedCall::new(
-        token,
-        vec![ProgramShardSelector::new(from, token), ProgramShardSelector::new(to, token)],
-        &Instruction::Transfer { amount },
-    )
-    .with_pda_seeds(vec![seed])
+/// A transfer of `asset` (a token instance or the native token: same bytes) out of `from`, which
+/// the sender authorises by `seed` (one of its PDAs) or by attaching its grant over `from`.
+pub fn transfer(asset: AccountId, from: AccountId, to: AccountId, amount: u128, seed: Option<PdaSeed>) -> SyncMessage {
+    let message = SyncMessage::new(Actor::new(from, asset), &Message::Transfer { to, amount });
+    match seed {
+        Some(seed) => message.with_pda_seeds([seed]),
+        None => message.with_grants([Actor::new(from, asset)]),
+    }
 }

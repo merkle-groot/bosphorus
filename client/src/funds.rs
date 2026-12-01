@@ -1,40 +1,39 @@
 //! The wallet's own funds, for an app with a wallet of its own (the Basecamp module): create or
-//! restore it, add accounts, move native LEZ, sync private state.
+//! restore it, add accounts, move native LEZ and tokens, sync private state.
 //!
-//! Private transfers go through `send_privacy_preserving_tx`, so they prove with
-//! `bosphorus_prover` like every other private tx (`proving::install`).
+//! Every transfer is built by [`Client::transfer_tx`]: native LEZ and our tokens take the same
+//! message, and a private recipient is paid at a blinded address.
 
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use lee::{AccountId, program::Program};
-use lee_core::encryption::SharedSecretKey;
 use bip39::Mnemonic;
 use common::{HashType, transaction::LeeTransaction};
-use lee::native_token::NATIVE_TOKEN_PROGRAM_ID;
+use lee::{AccountId, native_token::NATIVE_TOKEN_PROGRAM_ID};
 use sequencer_service_rpc::RpcClient as _;
-use wallet::{AccDecodeData, AccountIdentity, WalletCore, program_facades::native_token_transfer::NativeTokenTransfer};
+use wallet::WalletCore;
 
-use crate::{Client, Holder, TOKEN_ELF, no_sign, now_ms, send_error};
+use crate::{Client, Holder, now_ms};
 
 /// A transfer handed to the sequencer ([`Client::send_transfer`], or a pool op).
 pub struct TransferSent {
     pub hash: HashType,
-    /// The notes to decode once it lands: one shared secret per private account.
-    pub(crate) decode: Vec<(SharedSecretKey, AccountId)>,
+    /// This wallet's private accounts in it: the wallet syncs past it once it lands.
+    pub(crate) private: Vec<AccountId>,
     pub(crate) label: &'static str,
     pub(crate) started_ms: u64,
     pub submitted_ms: u64,
+    pub(crate) proving_ms: Option<u64>,
 }
 
-/// LEZ v0.3.1 ignores the storage password (keys are plain JSON); the file's 0600 mode is what
-/// protects it.
-const PASSWORD: &str = "";
+/// The storage password. An empty one leaves the storage unencrypted, as on v0.3.1; the file's
+/// 0600 mode is what protects it.
+pub(crate) const PASSWORD: &str = "";
 
 /// Creates `wallet_config.json` and `storage.json` in `home` for `sequencer`. A new wallet
-/// (`mnemonic: None`) starts syncing at the chain's tip, since nothing before it can be its own,
-/// and returns its recovery phrase; a restored one scans from `sync_from` (default the first
-/// block; LEZ's wallet saves after every block, so a scan of the whole testnet is slow).
+/// (`mnemonic: None`) starts its history at the chain's tip, since nothing before it can be its
+/// own, and returns its recovery phrase; a restored one scans from `sync_from` (default the first
+/// block).
 pub async fn create_wallet(home: &Path, sequencer: &str, mnemonic: Option<&str>, sync_from: Option<u64>) -> Result<Option<String>> {
     let (config_path, storage_path) = (home.join("wallet_config.json"), home.join("storage.json"));
     if storage_path.exists() {
@@ -56,13 +55,12 @@ pub async fn create_wallet(home: &Path, sequencer: &str, mnemonic: Option<&str>,
     let (mut wallet, created) = WalletCore::new_init_storage(config_path, storage_path.clone(), None, PASSWORD)?;
     let phrase = match mnemonic {
         None => {
-            let tip = wallet.client_owned().get_last_block_id().await.context("reading the chain's tip")?;
-            wallet.storage_mut().set_last_synced_block(tip);
+            wallet.start_at_chain_tip().await.context("reading the chain's tip")?;
             Some(created.to_string())
         }
         Some(words) => {
             let words = Mnemonic::parse(words.trim()).map_err(|e| anyhow!("recovery phrase: {e}"))?;
-            wallet.restore_storage(&words, PASSWORD)?;
+            wallet.restore_storage(&words);
             wallet.storage_mut().set_last_synced_block(sync_from.unwrap_or(1).saturating_sub(1));
             None
         }
@@ -91,13 +89,7 @@ impl Client {
 
     /// Native LEZ: a public balance from the sequencer, a private one from the wallet's notes.
     pub async fn native(&self, holder: Holder) -> Result<u128> {
-        match holder {
-            Holder::Public(id) => self.native_balance(id).await,
-            Holder::Private(id) => {
-                let account = self.wallet.get_account_private(id).unwrap_or_default();
-                lee_core::native_token::decode_balance(account.data.shard(NATIVE_TOKEN_PROGRAM_ID)).map_err(|e| anyhow!("{e:?}"))
-            }
-        }
+        self.token_balance(NATIVE_TOKEN_PROGRAM_ID, holder).await
     }
 
     /// Moves native LEZ, or a token when `token` is given, and returns once it is sent; the
@@ -117,78 +109,38 @@ impl Client {
         {
             bail!("{to} isn't a private account of this wallet: sending to someone else's private account needs their keys");
         }
+        let have = self.token_balance(token.unwrap_or(NATIVE_TOKEN_PROGRAM_ID), from).await?;
+        if have < amount {
+            bail!("{from} holds {have}, less than {amount}");
+        }
         let started_ms = now_ms()?;
-        let (hash, decode) = match token {
-            None => {
-                let facade = NativeTokenTransfer(&self.wallet);
-                match (from, to) {
-                    (Holder::Public(f), Holder::Public(t)) => {
-                        self.check_payer(f).await?;
-                        (facade.send_public_transfer(AccountIdentity::Public(f), AccountIdentity::PublicNoSign(t), amount).await.map_err(send_error)?, vec![])
-                    }
-                    (Holder::Public(f), Holder::Private(t)) => {
-                        let (hash, secret) = facade.send_shielded_transfer(AccountIdentity::Public(f), t, amount).await.map_err(send_error)?;
-                        (hash, vec![(secret, t)])
-                    }
-                    (Holder::Private(f), Holder::Public(t)) => {
-                        let (hash, secret) = facade.send_deshielded_transfer(f, t, amount).await.map_err(send_error)?;
-                        (hash, vec![(secret, f)])
-                    }
-                    (Holder::Private(f), Holder::Private(t)) => {
-                        let (hash, [s0, s1]) = facade.send_private_transfer_to_owned_account(f, t, amount).await.map_err(send_error)?;
-                        (hash, vec![(s0, f), (s1, t)])
-                    }
-                }
-            }
-            Some(token) => match (from, to) {
-                (Holder::Public(f), Holder::Public(t)) => {
-                    self.check_payer(f).await?;
-                    let accounts = vec![Holder::Public(f).signer(token), no_sign(t, token)];
-                    let data = Program::serialize_instruction(bosphorus_token::Instruction::Transfer { amount })?;
-                    (self.wallet.send_pub_tx_paid_by(accounts, data, token, None).await.map_err(send_error)?, vec![])
-                }
-                (Holder::Public(f), Holder::Private(t)) => {
-                    let program = self.program(token, TOKEN_ELF).await?;
-                    let accounts = vec![Holder::Public(f).signer(token), Holder::Private(t).signer(token)];
-                    let data = Program::serialize_instruction(bosphorus_token::Instruction::Transfer { amount })?;
-                    let (hash, secrets) = self.wallet.send_privacy_preserving_tx(accounts, data, &program).await.map_err(send_error)?;
-                    let secret = secrets.into_iter().next().context("no shared secret for the recipient")?;
-                    (hash, vec![(secret, t)])
-                }
-                (Holder::Private(f), to) => {
-                    let program = self.program(token, TOKEN_ELF).await?;
-                    let to_mention = match to {
-                        Holder::Public(t) => no_sign(t, token),
-                        Holder::Private(_) => to.signer(token),
-                    };
-                    let accounts = vec![Holder::Private(f).signer(token), to_mention];
-                    let data = Program::serialize_instruction(bosphorus_token::Instruction::Transfer { amount })?;
-                    let (hash, secrets) = self.wallet.send_privacy_preserving_tx(accounts, data, &program).await.map_err(send_error)?;
-                    // One shared secret per private account, in account order.
-                    let mut secrets = secrets.into_iter();
-                    let mut decode = vec![(secrets.next().context("no shared secret for the sender")?, f)];
-                    if let Holder::Private(t) = to {
-                        decode.push((secrets.next().context("no shared secret for the recipient")?, t));
-                    }
-                    (hash, decode)
-                }
-            },
-        };
-        let submitted_ms = now_ms()?;
+        let (tx, message) = Self::transfer_tx(token.unwrap_or(NATIVE_TOKEN_PROGRAM_ID), from, to, amount);
+        let (hash, proving_ms) = self.submit(&tx, message, None).await?;
         let label = if token.is_some() { "token.transfer" } else { "native.transfer" };
-        Ok(TransferSent { hash, decode, label, started_ms, submitted_ms })
+        Ok(TransferSent { hash, private: tx.private(), label, started_ms, submitted_ms: now_ms()?, proving_ms })
     }
 
-    /// Records a landed transfer: the `[measure]` line, then the private notes it made into the
-    /// wallet, saved.
-    pub async fn finish_transfer(&mut self, sent: &TransferSent, tx: &LeeTransaction, block: u64) -> Result<()> {
-        let private = !sent.decode.is_empty();
-        let proving = private.then(|| sent.submitted_ms - sent.started_ms);
-        self.measure(sent.label, if private { "private" } else { "public" }, sent.hash, sent.submitted_ms, proving, block, None).await;
-        if let LeeTransaction::PrivacyPreserving(tx) = tx {
-            let decode: Vec<_> = sent.decode.iter().map(|(secret, id)| AccDecodeData::Decode(*secret, *id)).collect();
-            self.wallet.decode_insert_privacy_preserving_transaction_results(tx, &decode)?;
-            self.wallet.store_persistent_data()?;
+    /// Records a landed transfer: checks its receipt, logs the `[measure]` line, then syncs the
+    /// wallet past it when it touched a private account.
+    pub async fn finish_transfer(&mut self, sent: &TransferSent, _tx: &LeeTransaction, block: u64) -> Result<()> {
+        let receipt = self.wallet.client_owned().get_transaction_receipt(sent.hash).await?;
+        if let Some(receipt) = &receipt {
+            anyhow::ensure!(receipt.success, "{} reverted in block {block} (it paid its fee, and changed nothing)", sent.label);
+        }
+        let fee = receipt.map(|r| r.fee.fee_base + u128::from(r.fee.tip));
+        let kind = if sent.private.is_empty() { "public" } else { "private" };
+        let _ = sent.started_ms;
+        self.measure(sent.label, kind, sent.hash, sent.submitted_ms, sent.proving_ms, block, fee).await;
+        if !sent.private.is_empty() {
+            self.sync_to(block).await?;
+        }
+        Ok(())
+    }
+
+    /// Syncs this wallet's private accounts at least to `block`.
+    pub async fn sync_to(&mut self, block: u64) -> Result<()> {
+        if self.synced_block() < block {
+            self.wallet.sync_to_block(block).await?;
         }
         Ok(())
     }

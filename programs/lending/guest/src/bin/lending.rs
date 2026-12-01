@@ -1,455 +1,383 @@
-//! `lending` guest: plan/apply glue. `plan` checks accounts and authorisation, derives amounts
-//! from the claims (`bosphorus_core::claims`), and emits the same deltas to every shard that needs
-//! them; each `apply` checks the claims against its own shard and applies them (constraints §6).
+//! `lending` guest. A user's op runs on its lending actor `(user, lending)`: it checks the user's
+//! authorisation, derives amounts from the claims (`bosphorus_core::claims`), and sends the same
+//! deltas to every actor that needs them; the market and position actors take them only from this
+//! program, check the claims against their own state and apply them (constraints §6).
 
 use bosphorus_core::{claims, validate_lltv};
 use bosphorus_lending::{
-    AdminOp, Config, Effect, Event, Funding, HealthClaim, Instruction, MAX_ASSETS, MAX_IRMS, MAX_LLTVS, Market,
-    MarketAccounts, MarketId, MarketOp, MarketParams, MarketState, Position, PositionOp, Salt, Shard, Window,
-    collateral_vault_seed, config_id, loan_vault_seed, pool_pay, pool_withdraw, position_id, transfer,
+    Config, Event, Funding, HealthClaim, Holding, MAX_ASSETS, MAX_IRMS, MAX_LLTVS, Market, MarketAccounts, MarketId,
+    MarketOp, MarketParams, MarketState, Message, Position, PositionOp, Shard, Window, collateral_vault_seed, config_id,
+    config_seed, loan_vault_seed, market_seed, pool_pay, pool_withdraw, position_id, transfer,
 };
-use bosphorus_oracle::Feed;
+use bosphorus_oracle::Message as OracleMessage;
 use lee_core::{
-    account::AccountId,
-    program::{
-        AccountMeta, PROGRAM_LOADER_ACCOUNT_ID, PdaSeed, Plan, PlanInput, ProgramEvent, ProgramHeader,
-        TimestampValidityWindow, run_program,
-    },
+    account::{AccountId, Actor},
+    program::{PdaSeed, ProgramEvent, ReceiveInput, Response, SyncMessage, TimestampValidityWindow},
 };
 
-fn main() {
-    run_program(plan, apply)
-}
+lee_core::actor_entrypoint!(handle);
 
 fn ok<T>(result: bosphorus_core::Result<T>) -> T {
     result.unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Sets `[t, t + w)` and returns its end.
-fn window(plan: &mut Plan, window: Window) -> u64 {
-    let end = ok(window.end());
-    plan.timestamp_window(TimestampValidityWindow::try_from(window.t..end).expect("w > 0"));
-    end
+fn decode(input: &ReceiveInput) -> Shard {
+    borsh::from_slice(&input.pre_state).expect("not a lending account")
 }
 
-fn event(plan: &mut Plan, event: Event) {
-    plan.event(ProgramEvent { selector: event.selector(), data: borsh::to_vec(&event).unwrap() });
+fn state(shard: &Shard) -> Vec<u8> {
+    borsh::to_vec(shard).unwrap()
 }
 
-/// The market's accounts, after checking `market` is the PDA of these params.
-fn market(this: &AccountId, params: &MarketParams, market: &AccountMeta) -> (MarketId, MarketAccounts) {
-    let id = params.id();
-    let accounts = MarketAccounts::new(this, &id);
-    assert_eq!(market.account_id, accounts.market, "market account is not derived from these params");
-    (id, accounts)
-}
-
-/// Design §4: an owner-only op needs an authorised `owner` whose `(owner, salt)` derives `position`.
-fn owned(this: &AccountId, id: &MarketId, owner: &AccountMeta, position: &AccountMeta, salt: &Salt) {
-    assert!(owner.is_authorized, "owner must authorise");
-    assert_eq!(
-        position.account_id,
-        position_id(this, id, &owner.account_id, salt),
-        "position is not derived from this owner and salt"
-    );
-}
-
-/// Owned, or held on the owner's own account (E9: a lender keeps its shares in `shard[lending]` of
-/// its private account; only `lending` writes that shard, constraints §1). Never for `Borrow`: the
-/// holder of a private account's keys can re-version it, so held debt couldn't be liquidated
-/// (Option 2 §2). Held accounts carry no debt, so withdrawals from them can't hurt anyone.
-fn owned_or_held(this: &AccountId, id: &MarketId, owner: &AccountMeta, position: &AccountMeta, salt: &Salt) {
-    if position.account_id == owner.account_id {
-        assert!(owner.is_authorized, "owner must authorise");
-    } else {
-        owned(this, id, owner, position, salt);
-    }
-}
-
-/// Optional trailing payout account; defaults to the owner.
-fn payout(owner: &AccountMeta, rest: &[AccountMeta]) -> AccountId {
-    match rest {
-        [] => owner.account_id,
-        [to] => to.account_id,
-        _ => panic!("too many accounts"),
-    }
-}
-
-/// Splits a screened market's trailing pool accounts (`n` of them) off `accounts`.
-fn pool_tail<'a>(params: &MarketParams, accounts: &'a [AccountMeta], n: usize) -> (&'a [AccountMeta], &'a [AccountMeta]) {
-    if params.pool.is_none() {
-        return (accounts, &[]);
-    }
-    assert!(accounts.len() >= n, "a screened market's ops list its pool accounts last");
-    accounts.split_at(accounts.len() - n)
-}
-
-/// `[pool_config, escrow]` of `asset`, checked against the market's pool.
-fn pool_ids(params: &MarketParams, asset: &AccountId, config: &AccountMeta, escrow: &AccountMeta) -> [AccountId; 2] {
-    let expected = params.pool_accounts(asset).expect("screened");
-    assert_eq!([config.account_id, escrow.account_id], expected, "wrong pool accounts");
-    expected
-}
-
-/// An inflow of `amount` into `vault`: a transfer from `payer`, or in a screened market the payer's
-/// lots (`funding`, summing to `amount`) through the pool. `pool` is `[pool_config, escrow]`.
-#[allow(clippy::too_many_arguments, reason = "the parts of one payment")]
-fn pay_in(
-    plan: &mut Plan,
-    params: &MarketParams,
-    asset: AccountId,
-    payer: AccountId,
-    vault: AccountId,
-    amount: u128,
-    funding: Option<Funding>,
-    pool: [&AccountMeta; 2],
-) {
-    match (params.pool, funding) {
-        (None, None) => plan.call(transfer(asset, payer, vault, amount, None)),
-        (Some(pool_program), Some(funding)) => {
-            let total = funding.spends.iter().try_fold(0u128, |sum, s| sum.checked_add(s.amount)).expect("amount overflow");
-            assert_eq!(total, amount, "the lots don't sum to the amount paid");
-            let accounts = pool_ids(params, &asset, pool[0], pool[1]);
-            plan.call(pool_withdraw(pool_program, asset, payer, accounts, vault, funding));
-        }
-        (None, Some(_)) => panic!("not a screened market: pay without funding"),
-        (Some(_), None) => panic!("a screened market is paid from pool lots: funding needed"),
-    }
-}
-
-/// An outflow of `amount` from `vault` (`seed`) to `to`: a transfer, or in a screened market into
-/// `to`'s market lot through the pool. `pool` is `[pool_config, escrow]` (unused when unscreened).
-#[allow(clippy::too_many_arguments, reason = "the parts of one payment")]
-fn pay_out(plan: &mut Plan, params: &MarketParams, asset: AccountId, vault: AccountId, seed: PdaSeed, to: AccountId, amount: u128, pool: &[&AccountMeta]) {
-    match params.pool {
-        None => plan.call(transfer(asset, vault, to, amount, Some(seed))),
-        Some(pool_program) => {
-            let accounts = pool_ids(params, &asset, pool[0], pool[1]);
-            plan.call(pool_pay(pool_program, asset, vault, seed, accounts, to, amount));
-        }
-    }
-}
-
-/// The two pool accounts of a screened op, or placeholders (never read) when unscreened.
-fn pair<'a>(pool: &'a [AccountMeta], escrow: usize, unused: &'a AccountMeta) -> [&'a AccountMeta; 2] {
-    if pool.is_empty() { [unused, unused] } else { [&pool[0], &pool[escrow]] }
-}
-
-fn price_check(plan: &mut Plan, params: &MarketParams, feed: &AccountMeta, health: &HealthClaim, end: u64) {
-    assert_eq!(feed.account_id, params.oracle_feed, "wrong oracle feed");
-    let check = Effect::Price { claim: health.price, max_age: params.max_price_age, window_end: end };
-    plan.inspect(feed, params.oracle_program, &check);
-}
-
-fn admin(plan: &mut Plan, this: &AccountId, accounts: &[AccountMeta], op: AdminOp) {
-    let [admin, config] = accounts else { panic!("takes [admin, config]") };
-    assert!(admin.is_authorized, "admin must sign");
-    assert_eq!(config.account_id, config_id(this), "wrong config account");
-    plan.effect(config, &Effect::Admin { signer: admin.account_id, op });
-}
-
-fn plan(input: &PlanInput, instruction: Instruction) -> Plan {
-    let this = &input.self_account_id;
-    let accounts = input.accounts.as_slice();
-    let mut plan = Plan::new(input);
-    match instruction {
-        Instruction::Init { admin, fee_recipient } => {
-            let [instance, config] = accounts else { panic!("takes [instance, config]") };
-            assert_eq!(instance.account_id, *this, "first account must be this program's header");
-            assert!(instance.is_authorized, "the header account must sign init");
-            assert_eq!(config.account_id, config_id(this), "wrong config account");
-            let config_data =
-                Config { admin, fee_recipient, enabled_lltvs: vec![], enabled_irms: vec![], enabled_assets: vec![] };
-            plan.effect(config, &Effect::Init(config_data));
-        }
-        Instruction::EnableLltv { lltv } => {
-            ok(validate_lltv(lltv));
-            admin(&mut plan, this, accounts, AdminOp::EnableLltv(lltv));
-        }
-        Instruction::EnableIrm { irm } => {
-            ok(irm.validate());
-            admin(&mut plan, this, accounts, AdminOp::EnableIrm(irm));
-        }
-        Instruction::SetFeeRecipient { fee_recipient } => {
-            admin(&mut plan, this, accounts, AdminOp::SetFeeRecipient(fee_recipient));
-        }
-        Instruction::EnableAsset { image_id } => {
-            admin(&mut plan, this, accounts, AdminOp::EnableAsset(image_id));
-        }
-        Instruction::SetFee { params, fee, window: w } => {
-            let [admin_account, config, market_account] = accounts else { panic!("takes [admin, config, market]") };
-            admin(&mut plan, this, &[admin_account.clone(), config.clone()], AdminOp::Check);
-            market(this, &params, market_account);
-            plan.effect(market_account, &Effect::Market { t: w.t, op: MarketOp::SetFee { fee } });
-            window(&mut plan, w);
-        }
-        Instruction::CreateMarket { params, window: w, images } => {
-            let [config, market_account, headers @ ..] = accounts else {
-                panic!("takes [config, market, header of each checked asset]")
-            };
-            ok(validate_lltv(params.lltv));
-            ok(params.irm.validate());
-            assert!(params.max_price_age > 0, "max_price_age must be positive");
-            assert_eq!(config.account_id, config_id(this), "wrong config account");
-            let (market_id, _) = market(this, &params, market_account);
-            // Each non-native asset runs enabled, immutable bytecode: its header shows the image id
-            // the config checks (findings F1).
-            let assets = params.checked_assets();
-            assert!(headers.len() == assets.len() && images.len() == assets.len(), "one header and image per checked asset");
-            for ((asset, header), image_id) in assets.iter().zip(headers).zip(&images) {
-                assert_eq!(header.account_id, *asset, "wrong asset header");
-                plan.inspect(header, PROGRAM_LOADER_ACCOUNT_ID, &Effect::AssetHeader { image_id: *image_id });
-            }
-            plan.effect(config, &Effect::CheckEnabled { lltv: params.lltv, irm: params.irm, images });
-            plan.effect(market_account, &Effect::CreateMarket { params: params.clone(), t: w.t });
-            window(&mut plan, w);
-            event(&mut plan, Event::MarketCreated { market_id, params });
-        }
-        Instruction::Supply { params, assets, rs, window: w, funding } => {
-            let (accounts, pool) = pool_tail(&params, accounts, 2);
-            let [market_account, position, payer, loan_vault] = accounts else {
-                panic!("takes [market, position, payer, loan_vault, (pool_config, escrow)]")
-            };
-            let (market_id, m) = market(this, &params, market_account);
-            assert_eq!(loan_vault.account_id, m.loan_vault, "wrong loan vault");
-            let shares = ok(claims::supply_shares(assets, &rs));
-            plan.effect(market_account, &Effect::Market { t: w.t, op: MarketOp::Supply { rs, assets, shares } });
-            plan.effect(position, &Effect::Position { market_id, op: PositionOp::Supply { shares } });
-            let pool = pair(pool, 1, payer);
-            pay_in(&mut plan, &params, params.loan_asset, payer.account_id, m.loan_vault, assets, funding, pool);
-            window(&mut plan, w);
-            event(&mut plan, Event::Supply { market_id, position: position.account_id, assets, shares });
-        }
-        Instruction::Withdraw { params, shares, salt, rs, window: w } => {
-            let (accounts, pool) = pool_tail(&params, accounts, 2);
-            let [owner, market_account, position, loan_vault, rest @ ..] = accounts else {
-                panic!("takes [owner, market, position, loan_vault, (to), (pool_config, escrow)]")
-            };
-            let (market_id, m) = market(this, &params, market_account);
-            owned_or_held(this, &market_id, owner, position, &salt);
-            assert_eq!(loan_vault.account_id, m.loan_vault, "wrong loan vault");
-            let assets = ok(claims::withdraw_assets(shares, &rs));
-            plan.effect(market_account, &Effect::Market { t: w.t, op: MarketOp::Withdraw { rs, shares, assets } });
-            plan.effect(position, &Effect::Position { market_id, op: PositionOp::Withdraw { shares } });
-            let to = payout(owner, rest);
-            let pool: Vec<_> = pool.iter().collect();
-            pay_out(&mut plan, &params, params.loan_asset, m.loan_vault, loan_vault_seed(&market_id), to, assets, &pool);
-            window(&mut plan, w);
-            event(&mut plan, Event::Withdraw { market_id, position: position.account_id, assets, shares });
-        }
-        Instruction::SupplyCollateral { params, assets, funding } => {
-            let (accounts, pool) = pool_tail(&params, accounts, 2);
-            let [position, payer, collateral_vault] = accounts else {
-                panic!("takes [position, payer, collateral_vault, (pool_config, escrow)]")
-            };
-            let market_id = params.id();
-            let m = MarketAccounts::new(this, &market_id);
-            assert_eq!(collateral_vault.account_id, m.collateral_vault, "wrong collateral vault");
-            assert!(assets > 0, "zero amount");
-            plan.effect(position, &Effect::Position { market_id, op: PositionOp::SupplyCollateral { assets } });
-            let pool = pair(pool, 1, payer);
-            pay_in(&mut plan, &params, params.collateral_asset, payer.account_id, m.collateral_vault, assets, funding, pool);
-            event(&mut plan, Event::SupplyCollateral { market_id, position: position.account_id, assets });
-        }
-        Instruction::WithdrawCollateral { params, assets, salt, health } => {
-            assert!(assets > 0, "zero amount");
-            let market_id = params.id();
-            let m = MarketAccounts::new(this, &market_id);
-            let (accounts, pool) = pool_tail(&params, accounts, 2);
-            let (owner, position, collateral_vault, rest) = match (&health, accounts) {
-                (Some(claim), [owner, market_account, position, feed, collateral_vault, rest @ ..]) => {
-                    market(this, &params, market_account);
-                    let end = window(&mut plan, claim.window);
-                    price_check(&mut plan, &params, feed, claim, end);
-                    plan.effect(market_account, &Effect::Market { t: claim.window.t, op: MarketOp::Check { rb: claim.rb } });
-                    (owner, position, collateral_vault, rest)
-                }
-                (None, [owner, position, collateral_vault, rest @ ..]) => (owner, position, collateral_vault, rest),
-                (Some(_), _) => panic!("takes [owner, market, position, feed, collateral_vault, (to)]"),
-                (None, _) => panic!("takes [owner, position, collateral_vault, (to)]"),
-            };
-            owned_or_held(this, &market_id, owner, position, &salt);
-            assert_eq!(collateral_vault.account_id, m.collateral_vault, "wrong collateral vault");
-            let health = health.map(|claim| ok(claims::health(&claim.price, &claim.rb, params.lltv)));
-            plan.effect(position, &Effect::Position { market_id, op: PositionOp::WithdrawCollateral { assets, health } });
-            let to = payout(owner, rest);
-            let pool: Vec<_> = pool.iter().collect();
-            pay_out(&mut plan, &params, params.collateral_asset, m.collateral_vault, collateral_vault_seed(&market_id), to, assets, &pool);
-            event(&mut plan, Event::WithdrawCollateral { market_id, position: position.account_id, assets });
-        }
-        Instruction::Borrow { params, assets, salt, health: claim } => {
-            let (accounts, pool) = pool_tail(&params, accounts, 2);
-            let [owner, market_account, position, feed, loan_vault, rest @ ..] = accounts else {
-                panic!("takes [owner, market, position, feed, loan_vault, (to), (pool_config, escrow)]")
-            };
-            let (market_id, m) = market(this, &params, market_account);
-            owned(this, &market_id, owner, position, &salt);
-            assert_eq!(loan_vault.account_id, m.loan_vault, "wrong loan vault");
-            let end = window(&mut plan, claim.window);
-            let shares = ok(claims::borrow_shares(assets, &claim.rb));
-            let health = ok(claims::health(&claim.price, &claim.rb, params.lltv));
-            price_check(&mut plan, &params, feed, &claim, end);
-            let op = MarketOp::Borrow { rb: claim.rb, assets, shares };
-            plan.effect(market_account, &Effect::Market { t: claim.window.t, op });
-            plan.effect(position, &Effect::Position { market_id, op: PositionOp::Borrow { shares, health } });
-            let to = payout(owner, rest);
-            let pool: Vec<_> = pool.iter().collect();
-            pay_out(&mut plan, &params, params.loan_asset, m.loan_vault, loan_vault_seed(&market_id), to, assets, &pool);
-            event(&mut plan, Event::Borrow { market_id, position: position.account_id, assets, shares });
-        }
-        Instruction::Liquidate { params, claimed, amount, price, rb, window: w, funding } => {
-            let (accounts, pool) = pool_tail(&params, accounts, 3);
-            let [liquidator, market_account, position, feed, loan_vault, collateral_vault, rest @ ..] = accounts else {
-                panic!("takes [liquidator, market, position, feed, loan_vault, collateral_vault, (to), (pool_config, loan_escrow, collateral_escrow)]")
-            };
-            let (market_id, m) = market(this, &params, market_account);
-            assert_eq!(loan_vault.account_id, m.loan_vault, "wrong loan vault");
-            assert_eq!(collateral_vault.account_id, m.collateral_vault, "wrong collateral vault");
-            let liquidation = ok(claims::liquidation(amount, &claimed, &price, &rb, params.lltv));
-            let health = ok(claims::liquidation_health(&price, &rb, params.lltv));
-            let end = window(&mut plan, w);
-            assert_eq!(feed.account_id, params.oracle_feed, "wrong oracle feed");
-            plan.inspect(feed, params.oracle_program, &Effect::Price { claim: price, max_age: params.max_price_age, window_end: end });
-            let op = MarketOp::Liquidate {
-                rb,
-                repaid_shares: liquidation.repaid_shares,
-                repaid_assets: liquidation.repaid_assets,
-                bad_shares: liquidation.bad_shares,
-            };
-            plan.effect(market_account, &Effect::Market { t: w.t, op });
-            let op = PositionOp::Liquidate { claimed, health, liquidation };
-            plan.effect(position, &Effect::Position { market_id, op });
-            let l = liquidation;
-            let loan_pool = pair(pool, 1, liquidator);
-            pay_in(&mut plan, &params, params.loan_asset, liquidator.account_id, m.loan_vault, l.repaid_assets, funding, loan_pool);
-            if l.seized != 0 {
-                let to = payout(liquidator, rest);
-                let collateral_pool: Vec<_> = if pool.is_empty() { vec![] } else { vec![&pool[0], &pool[2]] };
-                let seed = collateral_vault_seed(&market_id);
-                pay_out(&mut plan, &params, params.collateral_asset, m.collateral_vault, seed, to, l.seized, &collateral_pool);
-            }
-            event(&mut plan, Event::Liquidate { market_id, position: position.account_id, liquidation });
-        }
-        Instruction::ClaimFees { params, recipient, shares } => {
-            let [config, market_account, position] = accounts else {
-                panic!("takes [config, market, recipient_position]")
-            };
-            assert!(shares > 0, "zero amount");
-            assert_eq!(config.account_id, config_id(this), "wrong config account");
-            let (market_id, _) = market(this, &params, market_account);
-            let expected = position_id(this, &market_id, &recipient, &[0; 32]);
-            assert_eq!(position.account_id, expected, "not the recipient's position");
-            plan.effect(config, &Effect::CheckFeeRecipient { recipient });
-            // t = 0: no accrual (the shares claimed were read before this tx).
-            plan.effect(market_account, &Effect::Market { t: 0, op: MarketOp::ClaimFees { shares } });
-            plan.effect(position, &Effect::Position { market_id, op: PositionOp::Supply { shares } });
-            event(&mut plan, Event::FeesClaimed { market_id, position: position.account_id, shares });
-        }
-        Instruction::Repay { params, shares, rb, window: w, funding } => {
-            let (accounts, pool) = pool_tail(&params, accounts, 2);
-            let [market_account, position, payer, loan_vault] = accounts else {
-                panic!("takes [market, position, payer, loan_vault, (pool_config, escrow)]")
-            };
-            let (market_id, m) = market(this, &params, market_account);
-            assert_eq!(loan_vault.account_id, m.loan_vault, "wrong loan vault");
-            let assets = ok(claims::repay_assets(shares, &rb));
-            plan.effect(market_account, &Effect::Market { t: w.t, op: MarketOp::Repay { rb, shares, assets } });
-            plan.effect(position, &Effect::Position { market_id, op: PositionOp::Repay { shares } });
-            let pool = pair(pool, 1, payer);
-            pay_in(&mut plan, &params, params.loan_asset, payer.account_id, m.loan_vault, assets, funding, pool);
-            window(&mut plan, w);
-            event(&mut plan, Event::Repay { market_id, position: position.account_id, assets, shares });
-        }
-    }
-    plan
-}
-
-fn decode(pre_data: &[u8]) -> Shard {
-    borsh::from_slice(pre_data).expect("not a lending account")
-}
-
-fn encode(shard: Shard) -> Option<Vec<u8>> {
-    Some(borsh::to_vec(&shard).unwrap())
-}
-
-fn config(pre_data: &[u8]) -> Config {
-    match decode(pre_data) {
+fn config(input: &ReceiveInput) -> Config {
+    match decode(input) {
         Shard::Config(config) => config,
         _ => panic!("not the config"),
     }
 }
 
-fn apply(effect: Effect, pre_data: &[u8]) -> Option<Vec<u8>> {
-    match effect {
-        Effect::Init(config) => {
-            assert!(pre_data.is_empty(), "already initialised");
-            encode(Shard::Config(config))
+fn internal(input: &ReceiveInput) {
+    assert!(input.from_own_program(), "only this program sends this");
+}
+
+/// An op's response, built up as it goes: the root actor's own state (when it holds the position)
+/// and the messages it sends.
+struct Op<'a> {
+    input: &'a ReceiveInput,
+    this: AccountId,
+    response: Response,
+}
+
+impl<'a> Op<'a> {
+    fn new(input: &'a ReceiveInput) -> Self {
+        Self { input, this: input.receiver.program_account_id, response: Response::keep_state() }
+    }
+
+    fn user(&self) -> AccountId {
+        self.input.receiver.account_id
+    }
+
+    fn actor(&self, account: AccountId) -> Actor {
+        Actor::new(account, self.this)
+    }
+
+    fn send(&mut self, message: SyncMessage) {
+        self.response.sync_messages.push(message);
+    }
+
+    /// Sets `[t, t + w)` and returns its end.
+    fn window(&mut self, window: Window) -> u64 {
+        let end = ok(window.end());
+        let window = TimestampValidityWindow::try_from(window.t..end).expect("w > 0");
+        self.response.validity.timestamps = self.response.validity.timestamps.intersect(window).expect("windows overlap");
+        end
+    }
+
+    fn event(&mut self, event: Event) {
+        self.response.events.push(ProgramEvent { selector: event.selector(), data: borsh::to_vec(&event).unwrap() });
+    }
+
+    /// The market's accounts, for these params.
+    fn market(&self, params: &MarketParams) -> (MarketId, MarketAccounts) {
+        let id = params.id();
+        (id, MarketAccounts::new(&self.this, &id))
+    }
+
+    fn market_op(&mut self, market_id: MarketId, accounts: &MarketAccounts, t: u64, op: MarketOp) {
+        let market = self.actor(accounts.market);
+        self.send(SyncMessage::new(market, &Message::Market { market_id, t, op }));
+    }
+
+    /// Applies `op` to `position`: in this actor's own state when the position is held here,
+    /// otherwise by a message to it.
+    fn position_op(&mut self, position: AccountId, market_id: MarketId, op: PositionOp) {
+        if position == self.user() {
+            let pre = self.response.post_state.as_deref().unwrap_or(self.input.pre_state.as_ref()).to_vec();
+            let next = apply_position(&pre, market_id, &op);
+            self.response.post_state = Some(next.into());
+        } else {
+            let to = self.actor(position);
+            self.send(SyncMessage::new(to, &Message::Position { market_id, op }));
         }
-        Effect::Admin { signer, op } => {
-            let mut config = config(pre_data);
-            assert_eq!(signer, config.admin, "not the admin");
-            match op {
-                AdminOp::EnableLltv(lltv) => {
-                    assert!(!config.enabled_lltvs.contains(&lltv), "already enabled");
-                    assert!(config.enabled_lltvs.len() < MAX_LLTVS, "too many LLTVs");
-                    config.enabled_lltvs.push(lltv);
-                }
-                AdminOp::EnableIrm(irm) => {
-                    assert!(!config.enabled_irms.contains(&irm), "already enabled");
-                    assert!(config.enabled_irms.len() < MAX_IRMS, "too many IRMs");
-                    config.enabled_irms.push(irm);
-                }
-                AdminOp::EnableAsset(image_id) => {
-                    assert!(!config.enabled_assets.contains(&image_id), "already enabled");
-                    assert!(config.enabled_assets.len() < MAX_ASSETS, "too many assets");
-                    config.enabled_assets.push(image_id);
-                }
-                AdminOp::SetFeeRecipient(recipient) => config.fee_recipient = recipient,
-                AdminOp::Check => return None,
+    }
+
+    /// Design §4: an owner-only op needs the user (the owner) authorised; the position is the PDA of
+    /// `(owner, salt)`, or the owner's own account.
+    fn owned(&self, market_id: &MarketId, holding: Holding) -> AccountId {
+        assert!(self.input.is_authorized(), "owner must authorise");
+        match holding {
+            Holding::Position(salt) => position_id(&self.this, market_id, &self.user(), &salt),
+            Holding::Held => self.user(),
+        }
+    }
+
+    /// The payer authorises its own payment.
+    fn payer(&self) {
+        assert!(self.input.is_authorized(), "payer must authorise");
+    }
+
+    /// An inflow of `amount` into `vault`: a transfer from the user, or in a screened market the
+    /// user's lots (`funding`, summing to `amount`) through the pool.
+    fn pay_in(&mut self, params: &MarketParams, asset: AccountId, vault: AccountId, amount: u128, funding: Option<Funding>) {
+        let payer = self.user();
+        match (params.pool, funding) {
+            (None, None) => self.send(transfer(asset, payer, vault, amount, None)),
+            (Some(pool), Some(funding)) => {
+                let total = funding.spends.iter().try_fold(0u128, |sum, s| sum.checked_add(s.amount)).expect("amount overflow");
+                assert_eq!(total, amount, "the lots don't sum to the amount paid");
+                self.send(pool_withdraw(pool, asset, payer, vault, funding));
             }
-            encode(Shard::Config(config))
+            (None, Some(_)) => panic!("not a screened market: pay without funding"),
+            (Some(_), None) => panic!("a screened market is paid from pool lots: funding needed"),
         }
-        Effect::CheckEnabled { lltv, irm, images } => {
-            let config = config(pre_data);
-            assert!(config.enabled_lltvs.contains(&lltv), "LLTV not enabled");
-            assert!(config.enabled_irms.contains(&irm), "IRM not enabled");
-            assert!(images.iter().all(|i| config.enabled_assets.contains(i)), "asset bytecode not enabled");
-            None
+    }
+
+    /// An outflow of `amount` from `vault` (`seed`) to `to`: a transfer, or in a screened market into
+    /// `to`'s market lot through the pool.
+    fn pay_out(&mut self, params: &MarketParams, asset: AccountId, vault: AccountId, seed: PdaSeed, to: AccountId, amount: u128) {
+        match params.pool {
+            None => self.send(transfer(asset, vault, to, amount, Some(seed))),
+            Some(pool) => {
+                for message in pool_pay(pool, asset, vault, seed, to, amount) {
+                    self.send(message);
+                }
+            }
         }
-        Effect::AssetHeader { image_id } => {
-            let header = ProgramHeader::from_bytes(pre_data).expect("asset has no program header");
-            assert_eq!(header.image_id, image_id, "asset runs other bytecode than claimed");
-            assert!(header.immutable, "asset program can be updated");
-            None
+    }
+
+    /// The feed checks the claimed price is in it and fresh at the window's end.
+    fn price_check(&mut self, params: &MarketParams, health: &HealthClaim, end: u64) {
+        let feed = Actor::new(params.oracle_feed, params.oracle_program);
+        let check = OracleMessage::Check { claim: health.price, max_age: params.max_price_age, window_end: end };
+        self.send(SyncMessage::new(feed, &check));
+    }
+}
+
+fn apply_position(pre: &[u8], market_id: MarketId, op: &PositionOp) -> Vec<u8> {
+    let mut position = if pre.is_empty() {
+        Position { market_id, ..Position::default() }
+    } else {
+        let Shard::Position(position) = borsh::from_slice(pre).expect("not a lending account") else { panic!("not a position") };
+        position
+    };
+    assert_eq!(position.market_id, market_id, "position belongs to another market");
+    ok(position.apply(op));
+    state(&Shard::Position(position))
+}
+
+/// The config, checking the root holds the admin's grant.
+fn admin(input: &ReceiveInput) -> Config {
+    let this = input.receiver.program_account_id;
+    assert_eq!(input.receiver.account_id, config_id(&this), "not the config");
+    let config = config(input);
+    assert!(input.grants.contains(&Actor::new(config.admin, this)), "admin must sign");
+    config
+}
+
+fn set_config(config: Config) -> Response {
+    Response::set_state(state(&Shard::Config(config)))
+}
+
+fn handle(input: &ReceiveInput, message: Message) -> Response {
+    let this = input.receiver.program_account_id;
+    let at = input.receiver.account_id;
+    match message {
+        Message::Init { admin, fee_recipient } => {
+            assert_eq!(at, this, "init runs on this program's header account");
+            assert!(input.is_authorized(), "the header account must sign init");
+            let config = Config { admin, fee_recipient, enabled_lltvs: vec![], enabled_irms: vec![], enabled_assets: vec![] };
+            let to = Actor::new(config_id(&this), this);
+            Response::keep_state().send(SyncMessage::new(to, &Message::InitConfig(config)).with_pda_seeds([config_seed()]))
         }
-        Effect::CheckFeeRecipient { recipient } => {
-            assert_eq!(config(pre_data).fee_recipient, recipient, "not the fee recipient");
-            None
+        Message::InitConfig(config) => {
+            assert_eq!(input.from, Some(Actor::new(this, this)), "only the header initialises");
+            assert!(input.pre_state.is_empty(), "already initialised");
+            set_config(config)
         }
-        Effect::CreateMarket { params, t } => {
-            assert!(pre_data.is_empty(), "market already exists");
-            encode(Shard::Market(Market { params, state: MarketState::new(t) }))
+        Message::EnableLltv { lltv } => {
+            ok(validate_lltv(lltv));
+            let mut config = admin(input);
+            assert!(!config.enabled_lltvs.contains(&lltv), "already enabled");
+            assert!(config.enabled_lltvs.len() < MAX_LLTVS, "too many LLTVs");
+            config.enabled_lltvs.push(lltv);
+            set_config(config)
         }
-        Effect::Market { t, op } => {
-            let Shard::Market(mut market) = decode(pre_data) else { panic!("not a market") };
+        Message::EnableIrm { irm } => {
+            ok(irm.validate());
+            let mut config = admin(input);
+            assert!(!config.enabled_irms.contains(&irm), "already enabled");
+            assert!(config.enabled_irms.len() < MAX_IRMS, "too many IRMs");
+            config.enabled_irms.push(irm);
+            set_config(config)
+        }
+        Message::EnableAsset { asset } => {
+            let mut config = admin(input);
+            assert!(!config.enabled_assets.contains(&asset), "already enabled");
+            assert!(config.enabled_assets.len() < MAX_ASSETS, "too many assets");
+            config.enabled_assets.push(asset);
+            set_config(config)
+        }
+        Message::SetFeeRecipient { fee_recipient } => {
+            let mut config = admin(input);
+            config.fee_recipient = fee_recipient;
+            set_config(config)
+        }
+        Message::SetFee { params, fee, window: w } => {
+            admin(input);
+            let mut op = Op::new(input);
+            let (market_id, m) = op.market(&params);
+            op.market_op(market_id, &m, w.t, MarketOp::SetFee { fee });
+            op.window(w);
+            op.response
+        }
+        Message::CreateMarket { params, window: w } => {
+            ok(validate_lltv(params.lltv));
+            ok(params.irm.validate());
+            assert!(params.max_price_age > 0, "max_price_age must be positive");
+            assert_eq!(at, config_id(&this), "not the config");
+            let config = config(input);
+            assert!(config.enabled_lltvs.contains(&params.lltv), "LLTV not enabled");
+            assert!(config.enabled_irms.contains(&params.irm), "IRM not enabled");
+            // Each non-native asset is an instance the admin checked: enabled, immutable bytecode
+            // (findings F1).
+            assert!(params.checked_assets().iter().all(|a| config.enabled_assets.contains(a)), "asset not enabled");
+            let mut op = Op::new(input);
+            let (market_id, m) = op.market(&params);
+            let create = Message::CreateMarketAt { params: params.clone(), t: w.t };
+            op.send(SyncMessage::new(op.actor(m.market), &create).with_pda_seeds([market_seed(&market_id)]));
+            op.window(w);
+            op.event(Event::MarketCreated { market_id, params });
+            op.response
+        }
+        Message::CreateMarketAt { params, t } => {
+            assert_eq!(input.from, Some(Actor::new(config_id(&this), this)), "only the config creates markets");
+            assert_eq!(at, MarketAccounts::new(&this, &params.id()).market, "market account is not derived from these params");
+            assert!(input.pre_state.is_empty(), "market already exists");
+            Response::set_state(state(&Shard::Market(Market { params, state: MarketState::new(t) })))
+        }
+        Message::Market { market_id, t, op } => {
+            internal(input);
+            let Shard::Market(mut market) = decode(input) else { panic!("not a market") };
+            assert_eq!(market.params.id(), market_id, "not this market");
             ok(market.state.apply(&market.params.irm, t, &op));
-            encode(Shard::Market(market))
+            Response::set_state(state(&Shard::Market(market)))
         }
-        Effect::Position { market_id, op } => {
-            let mut position = if pre_data.is_empty() {
-                Position { market_id, ..Position::default() }
-            } else {
-                let Shard::Position(position) = decode(pre_data) else { panic!("not a position") };
-                position
+        Message::Position { market_id, op } => {
+            internal(input);
+            Response::set_state(apply_position(&input.pre_state, market_id, &op))
+        }
+        Message::Supply { params, assets, rs, window: w, funding, position } => {
+            let mut op = Op::new(input);
+            op.payer();
+            let (market_id, m) = op.market(&params);
+            let shares = ok(claims::supply_shares(assets, &rs));
+            op.market_op(market_id, &m, w.t, MarketOp::Supply { rs, assets, shares });
+            op.position_op(position, market_id, PositionOp::Supply { shares });
+            op.pay_in(&params, params.loan_asset, m.loan_vault, assets, funding);
+            op.window(w);
+            op.event(Event::Supply { market_id, position, assets, shares });
+            op.response
+        }
+        Message::Withdraw { params, shares, holding, rs, window: w, to } => {
+            let mut op = Op::new(input);
+            let (market_id, m) = op.market(&params);
+            let position = op.owned(&market_id, holding);
+            let assets = ok(claims::withdraw_assets(shares, &rs));
+            op.market_op(market_id, &m, w.t, MarketOp::Withdraw { rs, shares, assets });
+            op.position_op(position, market_id, PositionOp::Withdraw { shares });
+            op.pay_out(&params, params.loan_asset, m.loan_vault, loan_vault_seed(&market_id), to, assets);
+            op.window(w);
+            op.event(Event::Withdraw { market_id, position, assets, shares });
+            op.response
+        }
+        Message::SupplyCollateral { params, assets, funding, position } => {
+            assert!(assets > 0, "zero amount");
+            let mut op = Op::new(input);
+            op.payer();
+            let (market_id, m) = op.market(&params);
+            op.position_op(position, market_id, PositionOp::SupplyCollateral { assets });
+            op.pay_in(&params, params.collateral_asset, m.collateral_vault, assets, funding);
+            op.event(Event::SupplyCollateral { market_id, position, assets });
+            op.response
+        }
+        Message::WithdrawCollateral { params, assets, holding, health, to } => {
+            assert!(assets > 0, "zero amount");
+            let mut op = Op::new(input);
+            let (market_id, m) = op.market(&params);
+            let position = op.owned(&market_id, holding);
+            let health = health.map(|claim| {
+                let end = op.window(claim.window);
+                op.price_check(&params, &claim, end);
+                op.market_op(market_id, &m, claim.window.t, MarketOp::Check { rb: claim.rb });
+                ok(claims::health(&claim.price, &claim.rb, params.lltv))
+            });
+            op.position_op(position, market_id, PositionOp::WithdrawCollateral { assets, health });
+            op.pay_out(&params, params.collateral_asset, m.collateral_vault, collateral_vault_seed(&market_id), to, assets);
+            op.event(Event::WithdrawCollateral { market_id, position, assets });
+            op.response
+        }
+        Message::Borrow { params, assets, salt, health: claim, to } => {
+            let mut op = Op::new(input);
+            let (market_id, m) = op.market(&params);
+            let position = op.owned(&market_id, Holding::Position(salt));
+            let end = op.window(claim.window);
+            let shares = ok(claims::borrow_shares(assets, &claim.rb));
+            let health = ok(claims::health(&claim.price, &claim.rb, params.lltv));
+            op.price_check(&params, &claim, end);
+            op.market_op(market_id, &m, claim.window.t, MarketOp::Borrow { rb: claim.rb, assets, shares });
+            op.position_op(position, market_id, PositionOp::Borrow { shares, health });
+            op.pay_out(&params, params.loan_asset, m.loan_vault, loan_vault_seed(&market_id), to, assets);
+            op.event(Event::Borrow { market_id, position, assets, shares });
+            op.response
+        }
+        Message::Liquidate { params, claimed, amount, price, rb, window: w, funding, position, to } => {
+            let mut op = Op::new(input);
+            op.payer();
+            let (market_id, m) = op.market(&params);
+            let liquidation = ok(claims::liquidation(amount, &claimed, &price, &rb, params.lltv));
+            let health = ok(claims::liquidation_health(&price, &rb, params.lltv));
+            let end = op.window(w);
+            let feed = Actor::new(params.oracle_feed, params.oracle_program);
+            op.send(SyncMessage::new(feed, &OracleMessage::Check { claim: price, max_age: params.max_price_age, window_end: end }));
+            let market_op = MarketOp::Liquidate {
+                rb,
+                repaid_shares: liquidation.repaid_shares,
+                repaid_assets: liquidation.repaid_assets,
+                bad_shares: liquidation.bad_shares,
             };
-            assert_eq!(position.market_id, market_id, "position belongs to another market");
-            ok(position.apply(&op));
-            encode(Shard::Position(position))
+            op.market_op(market_id, &m, w.t, market_op);
+            op.position_op(position, market_id, PositionOp::Liquidate { claimed, health, liquidation });
+            op.pay_in(&params, params.loan_asset, m.loan_vault, liquidation.repaid_assets, funding);
+            if liquidation.seized != 0 {
+                op.pay_out(&params, params.collateral_asset, m.collateral_vault, collateral_vault_seed(&market_id), to, liquidation.seized);
+            }
+            op.event(Event::Liquidate { market_id, position, liquidation });
+            op.response
         }
-        Effect::Price { claim, max_age, window_end } => {
-            let feed: Feed = borsh::from_slice(pre_data).expect("not an oracle feed");
-            ok(claims::check_price(&claim, feed.price, feed.updated_at, max_age, window_end));
-            None
+        Message::ClaimFees { params, recipient, shares } => {
+            assert!(shares > 0, "zero amount");
+            assert_eq!(at, config_id(&this), "not the config");
+            assert_eq!(config(input).fee_recipient, recipient, "not the fee recipient");
+            let mut op = Op::new(input);
+            let (market_id, m) = op.market(&params);
+            let position = position_id(&this, &market_id, &recipient, &[0; 32]);
+            // t = 0: no accrual (the shares claimed were read before this tx).
+            op.market_op(market_id, &m, 0, MarketOp::ClaimFees { shares });
+            op.position_op(position, market_id, PositionOp::Supply { shares });
+            op.event(Event::FeesClaimed { market_id, position, shares });
+            op.response
+        }
+        Message::Repay { params, shares, rb, window: w, funding, position } => {
+            let mut op = Op::new(input);
+            op.payer();
+            let (market_id, m) = op.market(&params);
+            let assets = ok(claims::repay_assets(shares, &rb));
+            op.market_op(market_id, &m, w.t, MarketOp::Repay { rb, shares, assets });
+            op.position_op(position, market_id, PositionOp::Repay { shares });
+            op.pay_in(&params, params.loan_asset, m.loan_vault, assets, funding);
+            op.window(w);
+            op.event(Event::Repay { market_id, position, assets, shares });
+            op.response
         }
     }
 }

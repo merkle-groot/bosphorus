@@ -3,9 +3,9 @@
 //! under an accepted root, and only its depositor takes it back. Privacy: a withdrawal publishes
 //! no label, record or holder. Admission: a deposit from a private account isn't screenable.
 //!
-//! Dev-mode proofs: `RISC0_DEV_MODE=1 cargo test -p bosphorus-methods --release --test pool`.
-//! Real proofs, timed (GPU): `cargo test -p bosphorus-methods --release --features prove --test pool
-//! -- --ignored --nocapture real_proofs_pool`.
+//! Dev-mode proofs: `RISC0_DEV_MODE=1 cargo test -p bosphorus-methods --test pool`.
+//! Real proofs, timed: `cargo test -p bosphorus-methods --features prove --test pool -- --ignored
+//! --nocapture real_proofs_pool`.
 
 mod common;
 
@@ -13,17 +13,18 @@ use std::time::Instant;
 
 use bosphorus_methods::{POOL_ELF, TOKEN_ELF};
 use bosphorus_pool::{
-    Admission, Approved, DepositRecord, Instruction, Label, Lot, Lots, MAX_APPROVE, Removal, Shard, Spend, admissions,
-    approved_id, config_id, decode_lots, deposit_label, encode_lots, escrow_id, record_id, sha256,
+    Admission, Approved, DepositRecord, Label, Lot, Lots, MAX_APPROVE, Message, Removal, Shard, Spend, admitted,
+    approved_id, approved_seed, config_id, config_seed, decode_lots, deposit_label, encode_lots, escrow_id, escrow_seed,
+    record_id, record_seed, sha256,
 };
 use common::{
     Chain, addr, key,
-    private::{Keys, PrivateAccount},
+    private::{Keys, PrivateAccount, PrivateTx},
+    world::init_token,
 };
-use lee::{AccountId, PrivacyPreservingTransaction};
-use lee_core::{NullifierWitness, native_token::encode_balance};
+use lee::{AccountId, Actor, Authority, PrivacyPreservingTransaction};
+use lee_core::{NullifierWitness, PrivateWitness, native_token::encode_balance};
 
-const MINTER: u8 = 1;
 const ALICE: u8 = 2;
 const MALLORY: u8 = 4;
 const ASP: u8 = 21;
@@ -53,18 +54,18 @@ fn world() -> World {
 fn setup() -> World {
     let mut chain = Chain::new();
     let token = chain.deploy(TOKEN_ELF, &key(10));
-    let config = bosphorus_token::config_id(&token);
-    let init = bosphorus_token::Instruction::Init { mint_authority: addr(&key(MINTER)), decimals: 6 };
-    chain.call(token, vec![(token, token), (config, token)], &[&key(10)], init).unwrap();
-    for holder in [ALICE, MALLORY] {
-        let accounts = vec![(addr(&key(MINTER)), token), (config, token), (addr(&key(holder)), token)];
-        chain.call(token, accounts, &[&key(MINTER)], bosphorus_token::Instruction::Mint { amount: 1_000_000 }).unwrap();
-    }
+    init_token(&mut chain, token, &key(10), &[addr(&key(ALICE)), addr(&key(MALLORY))], 1_000_000);
     let pool = chain.deploy(POOL_ELF, &key(20));
-    let accounts = vec![(pool, pool), (config_id(&pool), pool), (approved_id(&pool), pool)];
-    chain.call(pool, accounts, &[&key(20)], Instruction::Init { asp: addr(&key(ASP)) }).unwrap();
+    let actors = [Actor::new(chain.pda(pool, config_seed()), pool), Actor::new(chain.pda(pool, approved_seed()), pool)];
+    chain.send(Actor::new(pool, pool), &actors, &[&key(20)], Message::Init { asp: addr(&key(ASP)) }).unwrap();
+    chain.pda(pool, escrow_seed(&token));
     let holder = chain.private_account(Keys::new(60), &[(token, encode_balance(5_000))]);
     World { chain, token, pool, holder }
+}
+
+/// A tx refused while proving (the simulation runs the public part too) or at settlement.
+fn refused(chain: &mut Chain, tx: anyhow::Result<PrivacyPreservingTransaction>) -> bool {
+    tx.and_then(|tx| chain.settle(&tx)).is_err()
 }
 
 /// The approved set holding `labels`, added in this order.
@@ -74,16 +75,53 @@ fn set_of(labels: &[Label]) -> Approved {
     set
 }
 
-/// What the ASP reads from a settled deposit tx.
-fn admitted(pool: &AccountId, tx: &PrivacyPreservingTransaction) -> Vec<Admission> {
-    let actions: Vec<_> = tx.message.public_actions.iter().map(|a| (a.account_id, a.effects.as_slice())).collect();
-    let signers: Vec<_> = tx.witness_set.signatures_and_public_keys().iter().map(|(_, pk)| AccountId::from(pk)).collect();
-    admissions(pool, &actions, &signers)
+/// The public signer actors of a tx: the actors whose grants a signature gave.
+fn public_signers(tx: &PrivacyPreservingTransaction) -> Vec<Actor> {
+    let context = &tx.message().public_context;
+    context
+        .actors
+        .iter()
+        .filter(|(a, authority)| **authority == Authority::Signer && context.authorized_accounts.contains(&a.account_id))
+        .map(|(a, _)| *a)
+        .collect()
+}
+
+/// What the ASP reads from a settled deposit tx: the records it declares, against its signers.
+fn admissions(w: &World, tx: &PrivacyPreservingTransaction) -> Vec<Admission> {
+    let signers = public_signers(tx);
+    let mut found = vec![];
+    for actor in tx.message().public_context.actors.keys().filter(|a| a.program_account_id == w.pool) {
+        let Ok(Shard::Record(deposit)) = borsh::from_slice(&w.chain.state_of(actor.account_id, w.pool)) else { continue };
+        let admitted = admitted(&deposit, &signers);
+        found.push(Admission { record: actor.account_id, deposit, admitted });
+    }
+    found
 }
 
 impl World {
     fn balance(&self, of: AccountId) -> u128 {
-        bosphorus_token::decode_balance(&self.chain.shard(of, self.token)).unwrap()
+        bosphorus_token::decode_balance(&self.chain.state_of(of, self.token)).unwrap()
+    }
+
+    fn p(&self, account: AccountId) -> Actor {
+        Actor::new(account, self.pool)
+    }
+
+    fn t(&self, account: AccountId) -> Actor {
+        Actor::new(account, self.token)
+    }
+
+    /// The holder's witness, granting its pool actor (and its balance) at the root, or without
+    /// `ask`.
+    fn witness(&self, ask: bool) -> PrivateWitness {
+        let programs = [self.pool, self.token];
+        self.holder.witness(&self.chain, ask.then_some(&programs[..]))
+    }
+
+    fn prove(&self, root: Actor, public: Vec<Actor>, signers: &[&common::Key], witness: PrivateWitness, message: Message) -> anyhow::Result<PrivacyPreservingTransaction> {
+        let programs = [(self.pool, POOL_ELF), (self.token, TOKEN_ELF)];
+        let tx = PrivateTx { root, public, signers, witnesses: vec![witness], programs: &programs };
+        self.chain.prove(tx, message)
     }
 
     fn escrow(&self) -> AccountId {
@@ -91,18 +129,18 @@ impl World {
     }
 
     fn lots(&self) -> Lots {
-        decode_lots(self.holder.account.data.shard(self.pool)).unwrap()
+        decode_lots(&self.holder.state_of(self.pool)).unwrap()
     }
 
     fn record(&self, label: &Label) -> DepositRecord {
-        match borsh::from_slice(&self.chain.shard(record_id(&self.pool, label), self.pool)).unwrap() {
+        match borsh::from_slice(&self.chain.state_of(record_id(&self.pool, label), self.pool)).unwrap() {
             Shard::Record(record) => record,
             other => panic!("{other:?}"),
         }
     }
 
     fn approved(&self) -> Approved {
-        match borsh::from_slice(&self.chain.shard(approved_id(&self.pool), self.pool)).unwrap() {
+        match borsh::from_slice(&self.chain.state_of(approved_id(&self.pool), self.pool)).unwrap() {
             Shard::Approved(approved) => approved,
             other => panic!("{other:?}"),
         }
@@ -112,9 +150,9 @@ impl World {
     fn advance(&mut self, tx: &PrivacyPreservingTransaction, lots: Lots, token: Option<u128>) {
         let (pool, t) = (self.pool, self.token);
         self.holder.advance(tx, |a| {
-            a.data.set_shard(pool, encode_lots(lots).try_into().unwrap());
+            a.data.set_actor_state(pool, encode_lots(lots).into());
             if let Some(balance) = token {
-                a.data.set_shard(t, encode_balance(balance));
+                a.data.set_actor_state(t, encode_balance(balance));
             }
         });
     }
@@ -123,11 +161,11 @@ impl World {
     fn deposit(&mut self, from: u8, amount: u128, nonce: u8) -> (Label, PrivacyPreservingTransaction) {
         let (pool, token, depositor) = (self.pool, self.token, addr(&key(from)));
         let label = deposit_label(&pool, &token, &depositor, &[nonce; 32]);
-        let selectors =
-            vec![(depositor, token), (record_id(&pool, &label), pool), (self.holder.keys.id(), pool), (self.escrow(), token)];
-        let ix = Instruction::Deposit { asset: token, amount, nonce: [nonce; 32] };
-        let witness = self.holder.witness(&self.chain, true);
-        let tx = self.chain.prove_signed(pool, POOL_ELF, &[(token, TOKEN_ELF)], selectors, &[&key(from)], vec![witness], ix).unwrap();
+        let record = self.chain.pda(pool, record_seed(&label));
+        let public = vec![self.p(record), self.t(depositor), self.t(self.escrow())];
+        // The holder's blinded address: a public root's message is published.
+        let message = Message::Deposit { asset: token, amount, nonce: [nonce; 32], holder: self.holder.payout() };
+        let tx = self.prove(self.p(depositor), public, &[&key(from)], self.witness(false), message).unwrap();
         self.chain.settle(&tx).unwrap();
         let mut lots = self.lots();
         lots.credit(Lot { asset: *token.value(), label, amount }).unwrap();
@@ -135,17 +173,17 @@ impl World {
         (label, tx)
     }
 
-    fn asp_call(&mut self, ix: Instruction, signer: u8) -> anyhow::Result<u64> {
+    fn asp_call(&mut self, message: Message, signer: u8) -> anyhow::Result<u64> {
         let pool = self.pool;
-        let accounts = vec![(addr(&key(signer)), pool), (config_id(&pool), pool), (approved_id(&pool), pool)];
-        self.chain.call(pool, accounts, &[&key(signer)], ix)
+        let actors = [self.p(addr(&key(signer))), self.p(approved_id(&pool))];
+        self.chain.send(self.p(config_id(&pool)), &actors, &[&key(signer)], message)
     }
 
     /// Returns the cycles the approval took.
     fn approve(&mut self, labels: &[Label]) -> u64 {
         let mut set = self.approved();
         set.approve(sha256, labels).unwrap();
-        self.asp_call(Instruction::Approve { labels: labels.to_vec(), root: set.root }, ASP).unwrap()
+        self.asp_call(Message::Approve { labels: labels.to_vec(), root: set.root }, ASP).unwrap()
     }
 
     fn remove(&mut self, labels: &[Label]) -> u64 {
@@ -156,11 +194,11 @@ impl World {
             set.remove(sha256, &removal).unwrap();
             removals.push(removal);
         }
-        self.asp_call(Instruction::Remove { removals, root: set.root }, ASP).unwrap()
+        self.asp_call(Message::Remove { removals, root: set.root }, ASP).unwrap()
     }
 
     /// Spends lots under the root of `set` (a label outside it gets the path of its first leaf).
-    fn withdraw_ix(&self, spends: &[(Label, u128)], set: &Approved) -> Instruction {
+    fn withdraw_ix(&self, spends: &[(Label, u128)], set: &Approved, to: AccountId) -> Message {
         let spends = spends
             .iter()
             .map(|(label, amount)| {
@@ -168,19 +206,18 @@ impl World {
                 Spend { label: *label, amount: *amount, path: Some(set.path(sha256, index).unwrap()) }
             })
             .collect();
-        Instruction::Withdraw { asset: self.token, spends, root: set.root }
+        Message::Withdraw { asset: self.token, spends, root: set.root, to }
     }
 
-    fn prove_withdraw(&self, ix: Instruction, to: AccountId, ask: bool) -> anyhow::Result<PrivacyPreservingTransaction> {
-        let (pool, token) = (self.pool, self.token);
-        let selectors = vec![(self.holder.keys.id(), pool), (config_id(&pool), pool), (self.escrow(), token), (to, token)];
-        let witness = self.holder.witness(&self.chain, ask);
-        self.chain.prove(pool, POOL_ELF, &[(token, TOKEN_ELF)], selectors, vec![witness], ix)
+    fn prove_withdraw(&self, message: Message, ask: bool) -> anyhow::Result<PrivacyPreservingTransaction> {
+        let Message::Withdraw { to, .. } = message else { unreachable!() };
+        let public = vec![self.p(config_id(&self.pool)), self.t(self.escrow()), self.t(to)];
+        self.prove(self.p(self.holder.keys.id()), public, &[], self.witness(ask), message)
     }
 
     /// Withdraws under the root of `set`, then checks nothing published links it to the deposits.
     fn withdraw_under(&mut self, spends: &[(Label, u128)], set: &Approved, to: AccountId) -> PrivacyPreservingTransaction {
-        let tx = self.prove_withdraw(self.withdraw_ix(spends, set), to, true).unwrap();
+        let tx = self.prove_withdraw(self.withdraw_ix(spends, set, to), true).unwrap();
         self.chain.settle(&tx).unwrap();
         let mut lots = self.lots();
         for (label, amount) in spends {
@@ -197,20 +234,18 @@ impl World {
 
     fn prove_ragequit(&self, from: u8, label: Label, amount: u128) -> anyhow::Result<PrivacyPreservingTransaction> {
         let (pool, token, depositor) = (self.pool, self.token, addr(&key(from)));
-        let selectors =
-            vec![(depositor, token), (record_id(&pool, &label), pool), (self.holder.keys.id(), pool), (self.escrow(), token)];
-        let witness = self.holder.witness(&self.chain, true);
-        let ix = Instruction::Ragequit { asset: token, label, amount };
-        self.chain.prove_signed(pool, POOL_ELF, &[(token, TOKEN_ELF)], selectors, &[&key(from)], vec![witness], ix)
+        let public = vec![self.p(depositor), self.p(record_id(&pool, &label)), self.t(self.escrow()), self.t(depositor)];
+        let message = Message::Ragequit { asset: token, label, amount, depositor };
+        self.prove(self.p(self.holder.keys.id()), public, &[&key(from)], self.witness(true), message)
     }
 
     /// The byte scan: the serialised tx and every public account it touched hold nothing that
     /// names the holder, nor any of `labels` or their records.
     fn assert_unlinked(&self, tx: &PrivacyPreservingTransaction, labels: &[Label]) {
         let mut published = vec![("tx".to_string(), borsh::to_vec(tx).unwrap())];
-        for action in &tx.message.public_actions {
-            let account = self.chain.state.get_account_by_id(action.account_id);
-            published.push((format!("public account {}", action.account_id), borsh::to_vec(&account).unwrap()));
+        for actor in tx.message().public_context.actors.keys() {
+            let account = self.chain.state.get_account_by_id(actor.account_id);
+            published.push((format!("public account {}", actor.account_id), borsh::to_vec(&account).unwrap()));
         }
         let mut secrets = self.holder.keys.identifying_bytes();
         for label in labels {
@@ -235,7 +270,7 @@ fn an_approved_deposit_withdraws_unlinked() {
     let expected = DepositRecord { label, asset: w.token, depositor: addr(&key(ALICE)), amount: 1_000, exited: false };
     assert_eq!(w.record(&label), expected);
     assert_eq!(w.balance(w.escrow()), 1_000);
-    let found = admitted(&w.pool, &tx);
+    let found = admissions(&w, &tx);
     assert_eq!(found.len(), 1);
     assert_eq!((found[0].record, &found[0].deposit, found[0].admitted), (record_id(&w.pool, &label), &expected, Ok(())));
 
@@ -258,14 +293,14 @@ fn only_approved_labels_under_accepted_roots_withdraw() {
     let (c, _) = w.deposit(ALICE, 300, 3);
     let to = addr(&key(RECIPIENT));
 
-    let tx = w.prove_withdraw(w.withdraw_ix(&[(a, 100)], &set_of(&[a])), to, true).unwrap();
-    assert!(w.chain.settle(&tx).is_err(), "withdrew under a root the ASP never published");
-    assert!(w.asp_call(Instruction::Approve { labels: vec![a], root: set_of(&[a]).root }, MALLORY).is_err(), "not the ASP");
-    assert!(w.asp_call(Instruction::Approve { labels: vec![a], root: set_of(&[b]).root }, ASP).is_err(), "root not the list's");
+    let tx = w.prove_withdraw(w.withdraw_ix(&[(a, 100)], &set_of(&[a]), to), true);
+    assert!(refused(&mut w.chain, tx), "withdrew under a root the ASP never published");
+    assert!(w.asp_call(Message::Approve { labels: vec![a], root: set_of(&[a]).root }, MALLORY).is_err(), "not the ASP");
+    assert!(w.asp_call(Message::Approve { labels: vec![a], root: set_of(&[b]).root }, ASP).is_err(), "root not the list's");
 
     w.approve(&[a]);
     for spends in [vec![(b, 100)], vec![(a, 100), (b, 100)]] {
-        assert!(w.prove_withdraw(w.withdraw_ix(&spends, &set_of(&[a])), to, true).is_err(), "b has no path under the root");
+        assert!(w.prove_withdraw(w.withdraw_ix(&spends, &set_of(&[a]), to), true).is_err(), "b has no path under the root");
     }
     // Roots now [a], [a, b]: the older one still works (approvals only add labels).
     w.approve(&[b]);
@@ -273,10 +308,10 @@ fn only_approved_labels_under_accepted_roots_withdraw() {
     // Roots [a], [a, b], [a, b, c]; removing c leaves only [a, b, (c removed)].
     w.approve(&[c]);
     w.remove(&[c]);
-    let tx = w.prove_withdraw(w.withdraw_ix(&[(a, 100)], &set_of(&[a])), to, true).unwrap();
-    assert!(w.chain.settle(&tx).is_err(), "an older root survived a removal");
-    let tx = w.prove_withdraw(w.withdraw_ix(&[(c, 100)], &set_of(&[a, b, c])), to, true).unwrap();
-    assert!(w.chain.settle(&tx).is_err(), "a removed label withdrew");
+    let tx = w.prove_withdraw(w.withdraw_ix(&[(a, 100)], &set_of(&[a]), to), true);
+    assert!(refused(&mut w.chain, tx), "an older root survived a removal");
+    let tx = w.prove_withdraw(w.withdraw_ix(&[(c, 100)], &set_of(&[a, b, c]), to), true);
+    assert!(refused(&mut w.chain, tx), "a removed label withdrew");
     w.withdraw(&[(a, 900), (b, 500)], to);
     assert_eq!(w.balance(to), 1_500);
 }
@@ -291,20 +326,20 @@ fn lots_pay_out_at_most_their_deposit() {
     w.approve(&[a, b]);
     let (set, to) = (w.approved(), addr(&key(RECIPIENT)));
     for spends in [vec![(a, 1_001)], vec![(a, 600), (a, 401)]] {
-        assert!(w.prove_withdraw(w.withdraw_ix(&spends, &set), to, true).is_err(), "more than the lot: {spends:?}");
+        assert!(w.prove_withdraw(w.withdraw_ix(&spends, &set, to), true).is_err(), "more than the lot: {spends:?}");
     }
-    assert!(w.prove_withdraw(w.withdraw_ix(&[(a, 1)], &set), to, false).is_err(), "holder didn't authorise");
+    assert!(w.prove_withdraw(w.withdraw_ix(&[(a, 1)], &set, to), false).is_err(), "holder didn't authorise");
 
     // Claiming 2,000 in lot a (the escrow holds 2,000): the proof binds a commitment that isn't on
     // chain ("Unrecognized commitment set digest").
     let (pool, token) = (w.pool, w.token);
-    let mut forged = w.holder.witness(&w.chain, true);
+    let mut forged = w.witness(true);
     let NullifierWitness::Update { account, .. } = &mut forged.nullifier else { unreachable!() };
     let lots = Lots(vec![Lot { asset: *token.value(), label: a, amount: 2_000 }, Lot { asset: *token.value(), label: b, amount: 1_000 }]);
-    account.data.set_shard(pool, encode_lots(lots).try_into().unwrap());
-    let selectors = vec![(w.holder.keys.id(), pool), (config_id(&pool), pool), (w.escrow(), token), (to, token)];
-    let ix = w.withdraw_ix(&[(a, 2_000)], &set);
-    let settled = w.chain.prove(pool, POOL_ELF, &[(token, TOKEN_ELF)], selectors, vec![forged], ix).and_then(|tx| w.chain.settle(&tx));
+    account.data.set_actor_state(pool, encode_lots(lots).into());
+    let message = w.withdraw_ix(&[(a, 2_000)], &set, to);
+    let public = vec![w.p(config_id(&pool)), w.t(w.escrow()), w.t(to)];
+    let settled = w.prove(w.p(w.holder.keys.id()), public, &[], forged, message).and_then(|tx| w.chain.settle(&tx));
     assert!(settled.is_err(), "an inflated lot was withdrawn");
 
     w.withdraw(&[(a, 1_000), (b, 1_000)], to);
@@ -321,8 +356,8 @@ fn only_the_depositor_takes_a_lot_back() {
     let to = addr(&key(RECIPIENT));
     w.withdraw(&[(a, 300)], to);
 
-    let tx = w.prove_ragequit(MALLORY, a, 700).unwrap();
-    assert!(w.chain.settle(&tx).is_err(), "mallory isn't the depositor (checked on the public record)");
+    let tx = w.prove_ragequit(MALLORY, a, 700);
+    assert!(refused(&mut w.chain, tx), "mallory isn't the depositor (checked on the public record)");
     assert!(w.prove_ragequit(ALICE, a, 1_000).is_err(), "more than is left");
     let before = w.balance(addr(&key(ALICE)));
     let tx = w.prove_ragequit(ALICE, a, 700).unwrap();
@@ -333,7 +368,7 @@ fn only_the_depositor_takes_a_lot_back() {
     assert_eq!(w.balance(w.escrow()), 0);
 
     assert!(w.prove_ragequit(ALICE, a, 700).is_err(), "the lot is gone");
-    assert!(w.prove_withdraw(w.withdraw_ix(&[(a, 1)], &w.approved()), to, true).is_err(), "withdrew a ragequit lot");
+    assert!(w.prove_withdraw(w.withdraw_ix(&[(a, 1)], &w.approved(), to), true).is_err(), "withdrew a ragequit lot");
 }
 
 /// A deposit from a private account lands but isn't admitted (no public debit shows where it came
@@ -343,17 +378,18 @@ fn a_private_source_isnt_admitted() {
     let mut w = world();
     let (pool, token, holder) = (w.pool, w.token, w.holder.keys.id());
     let label = deposit_label(&pool, &token, &holder, &[9; 32]);
-    let selectors = vec![(holder, token), (record_id(&pool, &label), pool), (holder, pool), (w.escrow(), token)];
-    let ix = Instruction::Deposit { asset: token, amount: 2_000, nonce: [9; 32] };
-    let tx = w.chain.prove(pool, POOL_ELF, &[(token, TOKEN_ELF)], selectors.clone(), vec![w.holder.witness(&w.chain, true)], ix).unwrap();
+    let record = w.chain.pda(pool, record_seed(&label));
+    let public = vec![w.p(record), w.t(w.escrow())];
+    let message = Message::Deposit { asset: token, amount: 2_000, nonce: [9; 32], holder };
+    let tx = w.prove(w.p(holder), public.clone(), &[], w.witness(true), message).unwrap();
     w.chain.settle(&tx).unwrap();
-    let found = admitted(&pool, &tx);
+    let found = admissions(&w, &tx);
     assert_eq!(found.len(), 1);
     assert!(found[0].admitted.is_err(), "a private source was admitted");
     w.advance(&tx, Lots(vec![Lot { asset: *token.value(), label, amount: 2_000 }]), Some(3_000));
 
-    let ix = Instruction::Ragequit { asset: token, label, amount: 2_000 };
-    let tx = w.chain.prove(pool, POOL_ELF, &[(token, TOKEN_ELF)], selectors, vec![w.holder.witness(&w.chain, true)], ix).unwrap();
+    let message = Message::Ragequit { asset: token, label, amount: 2_000, depositor: holder };
+    let tx = w.prove(w.p(holder), public, &[], w.witness(true), message).unwrap();
     w.chain.settle(&tx).unwrap();
     w.advance(&tx, Lots::default(), Some(5_000));
     assert_eq!(w.balance(w.escrow()), 0);
@@ -405,3 +441,4 @@ fn real_proofs_pool() {
         println!("| {op} | {cycles} |");
     }
 }
+

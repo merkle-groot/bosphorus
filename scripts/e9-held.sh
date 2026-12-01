@@ -30,6 +30,7 @@ if [[ -z "${E9_LENDING:-}" ]]; then
   bos lending enable-lltv --lending "$E9_LENDING" --admin "$PAYER" --lltv 80% --payer "$PAYER" > /dev/null
   bos lending enable-irm --lending "$E9_LENDING" --admin "$PAYER" "${IRM[@]}" --payer "$PAYER" > /dev/null
   bos lending enable-asset --lending "$E9_LENDING" --admin "$PAYER" --of "$TKA" --payer "$PAYER" > /dev/null
+  bos lending enable-asset --lending "$E9_LENDING" --admin "$PAYER" --of "$TKB" --payer "$PAYER" > /dev/null
 fi
 if [[ -z "${E9_MARKET:-}" ]]; then
   step "market: TKB loan, TKA collateral"
@@ -38,6 +39,8 @@ if [[ -z "${E9_MARKET:-}" ]]; then
 fi
 bos check --lending "$E9_LENDING" --oracle "$ORACLE" --token "$TKA" --token "$TKB" > /dev/null
 ON=(--lending "$E9_LENDING" --market "$E9_MARKET" --payer "$PAYER")
+# Held ops pay their fee from the lender's own private native LEZ (no public payer to link them).
+PON=(--lending "$E9_LENDING" --market "$E9_MARKET")
 publish 2.5
 : > "$REPORTS"
 
@@ -46,11 +49,12 @@ PUBLIC_LENDER=$(new_account public Public)
 bos token mint --token "$TKB" --authority "$PAYER" --to "$PUBLIC_LENDER" --amount 1000000000000 --payer "$PAYER" > /dev/null
 bos market supply "${ON[@]}" --from "$PUBLIC_LENDER" --assets 1000000000000 > /dev/null
 
-step "a private lender, funded by shielding 100,000 TKB"
+step "a private lender, funded by shielding 100,000 TKB and native LEZ for its fees"
 LENDER=$(new_account private Private)
 STAGE=$(new_account public Public)
+"$W" auth-transfer send --from "$PAYER" --to "$LENDER" --amount 1000000000 < /dev/null > /dev/null
 bos token mint --token "$TKB" --authority "$PAYER" --to "$STAGE" --amount 100000000000 --payer "$PAYER" > /dev/null
-expect "$(bos token shield --token "$TKB" --from "$STAGE" --to "$LENDER" --amount 100000000000)" 100000000000 "shielded TKB"
+expect "$(bos token shield --token "$TKB" --from "$STAGE" --to "$LENDER" --amount 100000000000 --payer "$PAYER")" 100000000000 "shielded TKB"
 
 # A held private op: its result; fails on a leak or on any public account but the market's.
 held_op() {
@@ -63,13 +67,14 @@ held_op() {
   report=$("$BOS_BIN" tx-report --tx "$tx" --owner "$LENDER" --market "$E9_MARKET" --check) \
     || { echo "$report" >&2; echo "FAIL: tx-report on $tx (leak?)" >&2; exit 1; }
   { echo "### $*"; echo "$report"; echo; } >> "$REPORTS"
-  grep -q '^  public accounts: 2$' <<< "$report" || { echo "$report" >&2; echo "FAIL: $tx touched more than the market and its vault" >&2; exit 1; }
+  # The market, its loan vault, and the fee inbox the in-proof fee goes to.
+  grep -q '^  public actors: 3$' <<< "$report" || { echo "$report" >&2; echo "FAIL: $tx touched more than the market and its vault" >&2; exit 1; }
   rm -f "$err"
   echo "$out"
 }
 
 step "held supply: 100,000 TKB into the lender's own private account"
-SHARES=$(held_op market supply "${ON[@]}" --from "$LENDER" --held --assets 100000000000)
+SHARES=$(held_op market supply "${PON[@]}" --from "$LENDER" --held --assets 100000000000)
 more "$SHARES" 0 "held shares"
 "$BOS_BIN" status --lending "$E9_LENDING" --market "$E9_MARKET" --owner "$LENDER" --held >&2
 expect "$(bos token balance --token "$TKB" --account "$LENDER")" 0 "private TKB after the supply"
@@ -83,7 +88,7 @@ sleep 30
 publish 2.5
 
 step "held withdraw of everything, back to the lender's private account"
-ASSETS=$(held_op market withdraw "${ON[@]}" --owner "$LENDER" --held --all)
+ASSETS=$(held_op market withdraw "${PON[@]}" --owner "$LENDER" --held --all)
 expect "$(bos token balance --token "$TKB" --account "$LENDER")" "$ASSETS" "private TKB after the withdraw"
 echo "supplied 100000000000, withdrew $ASSETS" >&2
 step "E9 held scenario passed; reports in $REPORTS"

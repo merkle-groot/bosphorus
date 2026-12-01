@@ -9,17 +9,14 @@ license.workspace = true
 [build-dependencies]
 risc0-build.workspace = true
 
-# Only for the real-proof tests (`--features prove`): our proving schedule.
-[dependencies]
-bosphorus-prover = { workspace = true, optional = true }
-
 [package.metadata.risc0]
-# Token and oracle are pinned to their deployed ELFs (src/lib.rs).
-methods = ["../lending/guest", "../pool/guest", "../faucet/guest", "../disclosure", "../test-caller"]
+methods = ["../token/guest", "../oracle/guest", "../lending/guest", "../pool/guest", "../faucet/guest", "../disclosure", "../test-caller"]
 
 # Essential tests (money safety + authorisation), run in-process on `V03State`.
 [dev-dependencies]
-lee.workspace = true
+# `test-utils`: genesis private accounts and `no_seal`. Tests run in the dev profile (it refuses
+# release builds).
+lee = { workspace = true, features = ["test-utils"] }
 lee_core.workspace = true
 program_loader_core.workspace = true
 bosphorus-token.workspace = true
@@ -35,4 +32,4 @@ borsh.workspace = true
 anyhow.workspace = true
 
 [features]
-prove = ["lee/prove", "dep:bosphorus-prover"]
+prove = ["lee/prove"]

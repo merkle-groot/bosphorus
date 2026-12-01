@@ -4,14 +4,14 @@
 
 use bosphorus_core::{WAD, claims, scale_price};
 use bosphorus_lending::{
-    Claimed, HealthClaim, Instruction, Interval, IrmParams, Liquidation, LiquidationAmount, Market, MarketAccounts,
-    MarketParams, Position, Shard, U256, Window, config_id, position_id,
+    Claimed, HealthClaim, Holding, Interval, IrmParams, Liquidation, LiquidationAmount, Market, MarketAccounts, MarketParams,
+    Message, Position, Shard, U256, Window, collateral_vault_seed, config_id, config_seed, loan_vault_seed, market_seed,
+    position_id, position_seed,
 };
 use bosphorus_methods::{LENDING_ELF, ORACLE_ELF, TOKEN_ELF};
-use lee::{AccountId, PrivateKey};
-use lee_core::program::PROGRAM_LOADER_ACCOUNT_ID;
+use lee::{AccountId, Actor};
 
-use super::{Chain, addr, key};
+use super::{Chain, Key, addr, key};
 
 pub const ALICE: u8 = 2; // borrower
 pub const BOB: u8 = 3; // lender
@@ -41,34 +41,38 @@ pub fn irm() -> IrmParams {
     IrmParams::linear_kink_apr(WAD / 50, WAD / 10, 3 * WAD, 8 * WAD / 10)
 }
 
-/// TKA (collateral) and TKB (loan) minted to alice and bob, TKA/TKB = 2.5, lending initialised by
-/// the admin with LLTV 0.8, one IRM and the token bytecode, and a market created.
+/// Inits `token` (deployed by `deployer`) with `MINTER` as mint authority, and mints to `holders`.
+pub fn init_token(chain: &mut Chain, token: AccountId, deployer: &Key, holders: &[AccountId], amount: u128) {
+    let config = Actor::new(chain.pda(token, bosphorus_token::config_seed()), token);
+    let init = bosphorus_token::Message::Init { mint_authority: addr(&key(MINTER)), decimals: 6 };
+    chain.send(Actor::new(token, token), &[config], &[deployer], init).unwrap();
+    for holder in holders {
+        let mint = bosphorus_token::Message::Mint { to: *holder, amount };
+        chain.send(Actor::new(addr(&key(MINTER)), token), &[config, Actor::new(*holder, token)], &[&key(MINTER)], mint).unwrap();
+    }
+}
+
+/// TKA (collateral) and TKB (loan) minted to alice, bob, mallory and the keeper, TKA/TKB = 2.5,
+/// lending initialised by the admin with LLTV 0.8, one IRM and both tokens, and a market created.
 pub fn setup() -> World {
     let mut chain = Chain::new();
     let tka = chain.deploy(TOKEN_ELF, &key(10));
     let tkb = chain.instance(chain.header(tka).program_first_segment, &key(11));
+    let holders: Vec<AccountId> = [ALICE, BOB, MALLORY, KEEPER].iter().map(|k| addr(&key(*k))).collect();
     for (token, deployer) in [(tka, key(10)), (tkb, key(11))] {
-        let init = bosphorus_token::Instruction::Init { mint_authority: addr(&key(MINTER)), decimals: 6 };
-        let config = bosphorus_token::config_id(&token);
-        chain.call(token, vec![(token, token), (config, token)], &[&deployer], init).unwrap();
-        for holder in [ALICE, BOB, MALLORY, KEEPER] {
-            let accounts = vec![(addr(&key(MINTER)), token), (config, token), (addr(&key(holder)), token)];
-            let mint = bosphorus_token::Instruction::Mint { amount: 1_000_000_000_000 };
-            chain.call(token, accounts, &[&key(MINTER)], mint).unwrap();
-        }
+        init_token(&mut chain, token, &deployer, &holders, 1_000_000_000_000);
     }
 
     let oracle = chain.deploy(ORACLE_ELF, &key(12));
-    let publisher = key(PUBLISHER);
-    let feed = bosphorus_oracle::feed_id(&oracle, &addr(&publisher), "TKA/TKB");
-    let accounts = vec![(addr(&publisher), oracle), (feed, oracle)];
-    let create = bosphorus_oracle::Instruction::CreateFeed { name: "TKA/TKB".into() };
-    chain.call(oracle, accounts, &[&publisher], create).unwrap();
+    let publisher = addr(&key(PUBLISHER));
+    let feed = chain.pda(oracle, bosphorus_oracle::feed_seed(&publisher, "TKA/TKB"));
+    let create = bosphorus_oracle::Message::CreateFeed { name: "TKA/TKB".into() };
+    chain.send(Actor::new(publisher, oracle), &[Actor::new(feed, oracle)], &[&key(PUBLISHER)], create).unwrap();
 
     let lending = chain.deploy(LENDING_ELF, &key(LENDING));
-    let config = config_id(&lending);
-    let init = Instruction::Init { admin: addr(&key(ADMIN)), fee_recipient: addr(&key(ADMIN)) };
-    chain.call(lending, vec![(lending, lending), (config, lending)], &[&key(LENDING)], init).unwrap();
+    let config = Actor::new(chain.pda(lending, config_seed()), lending);
+    let init = Message::Init { admin: addr(&key(ADMIN)), fee_recipient: addr(&key(ADMIN)) };
+    chain.send(Actor::new(lending, lending), &[config], &[&key(LENDING)], init).unwrap();
     let params = MarketParams {
         loan_asset: tkb,
         collateral_asset: tka,
@@ -79,13 +83,11 @@ pub fn setup() -> World {
         max_price_age: 3_600_000,
         pool: None,
     };
-    let admin = vec![(addr(&key(ADMIN)), lending), (config, lending)];
-    chain.call(lending, admin.clone(), &[&key(ADMIN)], Instruction::EnableLltv { lltv: params.lltv }).unwrap();
-    chain.call(lending, admin.clone(), &[&key(ADMIN)], Instruction::EnableIrm { irm: params.irm }).unwrap();
-    let image_id = chain.header(tka).image_id;
-    chain.call(lending, admin, &[&key(ADMIN)], Instruction::EnableAsset { image_id }).unwrap();
-
     let mut world = World { chain, tka, tkb, oracle, feed, lending, params };
+    world.admin(Message::EnableLltv { lltv: world.params.lltv }).unwrap();
+    world.admin(Message::EnableIrm { irm: world.params.irm }).unwrap();
+    world.admin(Message::EnableAsset { asset: tka }).unwrap();
+    world.admin(Message::EnableAsset { asset: tkb }).unwrap();
     world.publish("2.5");
     world.create_market().unwrap();
     world
@@ -100,36 +102,56 @@ impl World {
         position_id(&self.lending, &self.params.id(), &addr(&key(owner)), &ZERO)
     }
 
+    /// `account`'s lending actor.
+    pub fn l(&self, account: AccountId) -> Actor {
+        Actor::new(account, self.lending)
+    }
+
+    /// Registers this market's PDAs and the zero-salt positions of every test key, so txs that
+    /// create them carry their evidence.
+    pub fn register(&mut self) {
+        let (l, id) = (self.lending, self.params.id());
+        self.chain.pda(l, market_seed(&id));
+        self.chain.pda(l, loan_vault_seed(&id));
+        self.chain.pda(l, collateral_vault_seed(&id));
+        for k in 0..32 {
+            self.chain.pda(l, position_seed(&id, &addr(&key(k)), &ZERO));
+        }
+    }
+
     pub fn market(&self) -> Market {
-        match borsh::from_slice(&self.chain.shard(self.accounts().market, self.lending)).unwrap() {
+        match borsh::from_slice(&self.chain.state_of(self.accounts().market, self.lending)).unwrap() {
             Shard::Market(market) => market,
             other => panic!("{other:?}"),
         }
     }
 
     pub fn position(&self, owner: u8) -> Position {
-        match borsh::from_slice(&self.chain.shard(self.position_of(owner), self.lending)).unwrap() {
+        self.position_at(self.position_of(owner))
+    }
+
+    pub fn position_at(&self, at: AccountId) -> Position {
+        match borsh::from_slice(&self.chain.state_of(at, self.lending)).unwrap() {
             Shard::Position(position) => position,
             other => panic!("{other:?}"),
         }
     }
 
     pub fn balance(&self, token: AccountId, of: AccountId) -> u128 {
-        bosphorus_token::decode_balance(&self.chain.shard(of, token)).unwrap()
+        bosphorus_token::decode_balance(&self.chain.state_of(of, token)).unwrap()
     }
 
     /// Publishes at `now + 1 ms` (feed timestamps strictly increase).
     pub fn publish(&mut self, price: &str) {
         self.chain.now += 1;
-        let publisher = key(PUBLISHER);
-        let accounts = vec![(addr(&publisher), self.oracle), (self.feed, self.oracle)];
         let price = scale_price(price, 6, 6).unwrap();
-        let publish = bosphorus_oracle::Instruction::Publish { price, timestamp: self.chain.now };
-        self.chain.call(self.oracle, accounts, &[&publisher], publish).unwrap();
+        let publish = bosphorus_oracle::Message::Publish { price, timestamp: self.chain.now };
+        let publisher = Actor::new(addr(&key(PUBLISHER)), self.oracle);
+        self.chain.send(Actor::new(self.feed, self.oracle), &[publisher], &[&key(PUBLISHER)], publish).unwrap();
     }
 
     pub fn price(&self) -> U256 {
-        let feed: bosphorus_oracle::Feed = borsh::from_slice(&self.chain.shard(self.feed, self.oracle)).unwrap();
+        let feed: bosphorus_oracle::Feed = borsh::from_slice(&self.chain.state_of(self.feed, self.oracle)).unwrap();
         feed.price
     }
 
@@ -146,43 +168,68 @@ impl World {
         HealthClaim { price: Interval::exact(self.price()), rb: self.ratios().1, window: self.window() }
     }
 
-    pub fn lend(&mut self, ix: Instruction, accounts: Vec<(AccountId, AccountId)>, signers: &[&PrivateKey]) -> anyhow::Result<u64> {
-        self.chain.call(self.lending, accounts, signers, ix)
+    /// Sends a lending message to `root`, reaching `actors`; returns the charged cycles.
+    pub fn lend(&mut self, root: Actor, message: Message, actors: Vec<Actor>, signers: &[&Key]) -> anyhow::Result<u64> {
+        self.register();
+        self.chain.send(root, &actors, signers, message)
+    }
+
+    /// An admin op at the config, signed by `ADMIN`.
+    pub fn admin(&mut self, message: Message) -> anyhow::Result<u64> {
+        self.admin_as(ADMIN, Some(ADMIN), message)
+    }
+
+    /// An admin op naming `admin` as the signer actor, signed by `signer` (if anyone).
+    pub fn admin_as(&mut self, admin: u8, signer: Option<u8>, message: Message) -> anyhow::Result<u64> {
+        let config = self.l(config_id(&self.lending));
+        let mut actors = vec![self.l(addr(&key(admin)))];
+        if matches!(message, Message::SetFee { .. }) {
+            actors.push(self.l(self.accounts().market));
+        }
+        let signer = signer.map(key);
+        self.lend(config, message, actors, &signer.iter().collect::<Vec<_>>())
     }
 
     pub fn create_market(&mut self) -> anyhow::Result<u64> {
-        let images = self.params.checked_assets().iter().map(|a| self.chain.header(*a).image_id).collect();
-        self.create_market_claiming(images)
-    }
-
-    /// `create_market` with these claimed asset image ids (loan, then collateral).
-    pub fn create_market_claiming(&mut self, images: Vec<[u32; 8]>) -> anyhow::Result<u64> {
-        let mut accounts = vec![(config_id(&self.lending), self.lending), (self.accounts().market, self.lending)];
-        accounts.extend(self.params.checked_assets().into_iter().map(|a| (a, PROGRAM_LOADER_ACCOUNT_ID)));
-        let ix = Instruction::CreateMarket { params: self.params.clone(), window: self.window(), images };
-        self.lend(ix, accounts, &[])
+        let message = Message::CreateMarket { params: self.params.clone(), window: self.window() };
+        let market = self.l(self.accounts().market);
+        self.lend(self.l(config_id(&self.lending)), message, vec![market], &[])
     }
 
     pub fn supply(&mut self, payer: u8, position: AccountId, assets: u128) -> anyhow::Result<u64> {
-        let (l, m) = (self.lending, self.accounts());
-        let accounts = vec![(m.market, l), (position, l), (addr(&key(payer)), self.tkb), (m.loan_vault, self.tkb)];
-        let ix = Instruction::Supply { params: self.params.clone(), assets, rs: self.ratios().0, window: self.window(), funding: None };
-        self.lend(ix, accounts, &[&key(payer)])
+        let (m, tkb, payer_id) = (self.accounts(), self.tkb, addr(&key(payer)));
+        let actors = vec![self.l(m.market), self.l(position), Actor::new(payer_id, tkb), Actor::new(m.loan_vault, tkb)];
+        let message = Message::Supply { params: self.params.clone(), assets, rs: self.ratios().0, window: self.window(), funding: None, position };
+        self.lend(self.l(payer_id), message, actors, &[&key(payer)])
     }
 
     pub fn supply_collateral(&mut self, payer: u8, position: AccountId, assets: u128) -> anyhow::Result<u64> {
-        let (l, m) = (self.lending, self.accounts());
-        let accounts = vec![(position, l), (addr(&key(payer)), self.tka), (m.collateral_vault, self.tka)];
-        self.lend(Instruction::SupplyCollateral { params: self.params.clone(), assets, funding: None }, accounts, &[&key(payer)])
+        let (m, tka, payer_id) = (self.accounts(), self.tka, addr(&key(payer)));
+        let actors = vec![self.l(position), Actor::new(payer_id, tka), Actor::new(m.collateral_vault, tka)];
+        let message = Message::SupplyCollateral { params: self.params.clone(), assets, funding: None, position };
+        self.lend(self.l(payer_id), message, actors, &[&key(payer)])
     }
 
-    /// `owner` is who the tx names as owner, `signer` who actually signs (if anyone).
+    /// The holding of `owner`'s that `position` names: its own account, or its zero-salt PDA.
+    fn holding(&self, owner: u8, position: AccountId) -> Holding {
+        if position == addr(&key(owner)) { Holding::Held } else { Holding::Position(ZERO) }
+    }
+
+    /// `owner` is whose actor the tx runs at, `signer` who actually signs (if anyone); `position`
+    /// is declared, and the owner's own zero-salt position too.
     pub fn withdraw_as(&mut self, owner: u8, signer: Option<u8>, position: AccountId, shares: u128, rs: Interval<u128>) -> anyhow::Result<u64> {
-        let (l, m) = (self.lending, self.accounts());
-        let accounts = vec![(addr(&key(owner)), self.tkb), (m.market, l), (position, l), (m.loan_vault, self.tkb)];
-        let ix = Instruction::Withdraw { params: self.params.clone(), shares, salt: ZERO, rs, window: self.window() };
+        let (m, tkb, owner_id) = (self.accounts(), self.tkb, addr(&key(owner)));
+        let actors = vec![
+            self.l(m.market),
+            self.l(position),
+            self.l(self.position_of(owner)),
+            Actor::new(m.loan_vault, tkb),
+            Actor::new(owner_id, tkb),
+        ];
+        let holding = self.holding(owner, position);
+        let message = Message::Withdraw { params: self.params.clone(), shares, holding, rs, window: self.window(), to: owner_id };
         let signer = signer.map(key);
-        self.lend(ix, accounts, &signer.iter().collect::<Vec<_>>())
+        self.lend(self.l(owner_id), message, actors, &signer.iter().collect::<Vec<_>>())
     }
 
     pub fn withdraw(&mut self, owner: u8, shares: u128) -> anyhow::Result<u64> {
@@ -191,17 +238,18 @@ impl World {
     }
 
     pub fn borrow_as(&mut self, owner: u8, signer: Option<u8>, position: AccountId, assets: u128, health: HealthClaim) -> anyhow::Result<u64> {
-        let (l, m) = (self.lending, self.accounts());
-        let accounts = vec![
-            (addr(&key(owner)), self.tkb),
-            (m.market, l),
-            (position, l),
-            (self.feed, self.oracle),
-            (m.loan_vault, self.tkb),
+        let (m, tkb, owner_id) = (self.accounts(), self.tkb, addr(&key(owner)));
+        let actors = vec![
+            self.l(m.market),
+            self.l(position),
+            self.l(self.position_of(owner)),
+            Actor::new(self.feed, self.oracle),
+            Actor::new(m.loan_vault, tkb),
+            Actor::new(owner_id, tkb),
         ];
-        let ix = Instruction::Borrow { params: self.params.clone(), assets, salt: ZERO, health };
+        let message = Message::Borrow { params: self.params.clone(), assets, salt: ZERO, health, to: owner_id };
         let signer = signer.map(key);
-        self.lend(ix, accounts, &signer.iter().collect::<Vec<_>>())
+        self.lend(self.l(owner_id), message, actors, &signer.iter().collect::<Vec<_>>())
     }
 
     pub fn borrow(&mut self, owner: u8, assets: u128) -> anyhow::Result<u64> {
@@ -210,17 +258,15 @@ impl World {
     }
 
     pub fn withdraw_collateral_as(&mut self, owner: u8, signer: Option<u8>, position: AccountId, assets: u128, health: Option<HealthClaim>) -> anyhow::Result<u64> {
-        let (l, m) = (self.lending, self.accounts());
-        let mut accounts = vec![(addr(&key(owner)), self.tka)];
+        let (m, tka, owner_id) = (self.accounts(), self.tka, addr(&key(owner)));
+        let mut actors = vec![self.l(position), self.l(self.position_of(owner)), Actor::new(m.collateral_vault, tka), Actor::new(owner_id, tka)];
         if health.is_some() {
-            accounts.extend([(m.market, l), (position, l), (self.feed, self.oracle)]);
-        } else {
-            accounts.push((position, l));
+            actors.extend([self.l(m.market), Actor::new(self.feed, self.oracle)]);
         }
-        accounts.push((m.collateral_vault, self.tka));
-        let ix = Instruction::WithdrawCollateral { params: self.params.clone(), assets, salt: ZERO, health };
+        let holding = self.holding(owner, position);
+        let message = Message::WithdrawCollateral { params: self.params.clone(), assets, holding, health, to: owner_id };
         let signer = signer.map(key);
-        self.lend(ix, accounts, &signer.iter().collect::<Vec<_>>())
+        self.lend(self.l(owner_id), message, actors, &signer.iter().collect::<Vec<_>>())
     }
 
     pub fn withdraw_collateral(&mut self, owner: u8, assets: u128) -> anyhow::Result<u64> {
@@ -243,17 +289,29 @@ impl World {
         price: Interval<U256>,
         rb: Interval<u128>,
     ) -> anyhow::Result<u64> {
-        let (l, m) = (self.lending, self.accounts());
-        let accounts = vec![
-            (addr(&key(KEEPER)), self.tkb),
-            (m.market, l),
-            (self.position_of(owner), l),
-            (self.feed, self.oracle),
-            (m.loan_vault, self.tkb),
-            (m.collateral_vault, self.tka),
+        let (m, keeper) = (self.accounts(), addr(&key(KEEPER)));
+        let position = self.position_of(owner);
+        let actors = vec![
+            self.l(m.market),
+            self.l(position),
+            Actor::new(self.feed, self.oracle),
+            Actor::new(keeper, self.tkb),
+            Actor::new(m.loan_vault, self.tkb),
+            Actor::new(m.collateral_vault, self.tka),
+            Actor::new(keeper, self.tka),
         ];
-        let ix = Instruction::Liquidate { params: self.params.clone(), claimed, amount, price, rb, window: self.window(), funding: None };
-        self.lend(ix, accounts, &[&key(KEEPER)])
+        let message = Message::Liquidate {
+            params: self.params.clone(),
+            claimed,
+            amount,
+            price,
+            rb,
+            window: self.window(),
+            funding: None,
+            position,
+            to: keeper,
+        };
+        self.lend(self.l(keeper), message, actors, &[&key(KEEPER)])
     }
 
     /// A full liquidation as the keeper would size it; returns what core derived.
@@ -266,16 +324,18 @@ impl World {
 
     pub fn claim_fees(&mut self, recipient: AccountId, shares: u128) -> anyhow::Result<u64> {
         let l = self.lending;
-        let position = position_id(&l, &self.params.id(), &recipient, &ZERO);
-        let accounts = vec![(config_id(&l), l), (self.accounts().market, l), (position, l)];
-        self.lend(Instruction::ClaimFees { params: self.params.clone(), recipient, shares }, accounts, &[])
+        let id = self.params.id();
+        let position = self.chain.pda(l, position_seed(&id, &recipient, &ZERO));
+        let actors = vec![self.l(self.accounts().market), self.l(position)];
+        let message = Message::ClaimFees { params: self.params.clone(), recipient, shares };
+        self.lend(self.l(config_id(&l)), message, actors, &[])
     }
 
     pub fn repay(&mut self, payer: u8, position: AccountId, shares: u128) -> anyhow::Result<u64> {
-        let (l, m) = (self.lending, self.accounts());
-        let accounts = vec![(m.market, l), (position, l), (addr(&key(payer)), self.tkb), (m.loan_vault, self.tkb)];
-        let ix = Instruction::Repay { params: self.params.clone(), shares, rb: self.ratios().1, window: self.window(), funding: None };
-        self.lend(ix, accounts, &[&key(payer)])
+        let (m, tkb, payer_id) = (self.accounts(), self.tkb, addr(&key(payer)));
+        let actors = vec![self.l(m.market), self.l(position), Actor::new(payer_id, tkb), Actor::new(m.loan_vault, tkb)];
+        let message = Message::Repay { params: self.params.clone(), shares, rb: self.ratios().1, window: self.window(), funding: None, position };
+        self.lend(self.l(payer_id), message, actors, &[&key(payer)])
     }
 }
 
@@ -294,4 +354,3 @@ pub fn at_the_limit() -> World {
     w.borrow(ALICE, 2_000_000).unwrap();
     w
 }
-

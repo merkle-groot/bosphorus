@@ -1,31 +1,31 @@
-//! Private accounts for in-process tests: keys (LEZ's test-only `TestPrivateKeys`, as in the S2
-//! spike), funding, and proving/settling a privacy-preserving tx against `V03State`.
-//! Proofs are real unless `RISC0_DEV_MODE=1`.
+//! Private accounts for in-process tests: keys, funding, and proving/settling a privacy-preserving
+//! tx against `V03State`. Proofs are real unless `RISC0_DEV_MODE=1`.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
 
 use anyhow::Result;
 use borsh::BorshSerialize;
-#[cfg(feature = "prove")]
-use bosphorus_prover::execute_and_prove;
-#[cfg(not(feature = "prove"))]
-use lee::privacy_preserving_transaction::circuit::execute_and_prove;
 use lee::{
-    Account, AccountId, PrivacyPreservingTransaction, PrivateKey,
+    Account, AccountId, Actor, ActorState, Authority, Placement, PrivacyPreservingTransaction, PublicExecutionContext,
+    RootCall, SenderPresentation, TransactionEntry, execute_and_prove,
     privacy_preserving_transaction::{
         Message, WitnessSet,
-        circuit::{ProgramWithDependencies, ProvingInput},
+        circuit::{ProgramCatalog, Simulation},
     },
     program::Program,
+    signature::Signer,
+    test_utils::no_seal,
 };
 use lee_core::{
-    AuthorizationSecretKey, Commitment, Identifier, NullifierPublicKey, NullifierSecretKey, NullifierWitness,
-    PrivateWitness, WitnessKind,
-    account::{Nonce, ProgramShardSelector},
-    encryption::ViewingPublicKey,
+    AuthorizationSecretKey, Commitment, Nullifier, NullifierPublicKey, NullifierSecretKey,
+    NullifierWitness, PrivateWitness, ProvingInput, RegularKey, WitnessKind, encryption::ViewingPublicKey,
+    signing_key::KeyType,
 };
 
-use super::{Chain, addr};
+use super::{Chain, Key, addr};
 
 #[derive(Clone)]
 pub struct Keys {
@@ -52,7 +52,7 @@ impl Keys {
     }
 
     pub fn id(&self) -> AccountId {
-        AccountId::for_regular_private_account(&self.npk(), &self.vpk(), Identifier::ZERO)
+        AccountId::for_regular_private_account(&self.npk(), &self.vpk())
     }
 
     /// Byte strings that would identify this owner if they showed up on chain.
@@ -76,95 +76,159 @@ pub struct PrivateAccount {
 }
 
 impl PrivateAccount {
-    /// Spend witness with `ask` (authorised) or without.
-    pub fn witness(&self, chain: &Chain, ask: bool) -> PrivateWitness {
+    /// Spend witness with `ask`, granting its actors under `signer_programs` at the root, or
+    /// (`None`) with the nullifier key only: updatable but not authorised.
+    pub fn witness(&self, chain: &Chain, signer_programs: Option<&[AccountId]>) -> PrivateWitness {
         let commitment = Commitment::new(&self.keys.id(), &self.account);
+        let kind = match signer_programs {
+            Some(_) => RegularKey::Authorized(self.keys.ask),
+            None => RegularKey::Nullifying(self.keys.nsk()),
+        };
         PrivateWitness {
             vpk: self.keys.vpk(),
             random_seed: [7; 32],
-            identifier: Identifier::ZERO,
-            kind: WitnessKind::Regular { ask: ask.then_some(self.keys.ask) },
+            kind: WitnessKind::Regular(kind),
             nullifier: NullifierWitness::Update {
                 account: self.account.clone(),
-                view_tag: 0,
-                nsk: self.keys.nsk(),
                 membership_proof: chain.state.get_proof_for_commitment(&commitment).expect("commitment in state"),
             },
+            address_openings: BTreeSet::from([self.opening()]),
+            signer_programs: signer_programs.unwrap_or_default().iter().copied().collect(),
         }
     }
 
-    /// After a tx the owner knows its new plaintext: `update` the shards, bump the nonce. The tx
-    /// must carry the matching commitment, so this also checks what the circuit paid out.
+    /// The blinding factor this version of the account opens: fresh per version, so payouts to
+    /// it don't link.
+    pub fn opening(&self) -> [u8; 32] {
+        let mut factor = self.keys.d;
+        for (i, b) in self.account.nonce.0.to_le_bytes().into_iter().enumerate() {
+            factor[i] ^= b;
+        }
+        factor[31] ^= 0xA5;
+        factor
+    }
+
+    /// Where to pay this account without naming it: its blinded address, which its witness opens.
+    pub fn payout(&self) -> AccountId {
+        self.keys.id().blinded(&self.opening())
+    }
+
+    /// After a tx the owner knows its new plaintext: `update` the actor states, bump the nonce. The
+    /// tx must carry the matching commitment, so this also checks what the circuit paid out.
     pub fn advance(&mut self, tx: &PrivacyPreservingTransaction, update: impl FnOnce(&mut Account)) {
         let mut next = self.account.clone();
         update(&mut next);
         next.nonce = next.nonce.private_account_nonce_increment(&self.keys.nsk());
         let commitment = Commitment::new(&self.keys.id(), &next);
-        assert!(tx.message.commitments().contains(&commitment), "the owner's new private state isn't what we expected");
+        assert!(tx.message().execution.commitments().contains(&commitment), "the owner's new private state isn't what we expected");
         self.account = next;
+    }
+
+    /// `program`'s actor state here.
+    pub fn state_of(&self, program: AccountId) -> Vec<u8> {
+        self.account.data.actor_state(program).to_vec()
     }
 }
 
+/// A blinding factor for `actor` in the tx at `block`: fresh per tx, so its aliases don't link.
+fn blinding(block: u64, actor: &Actor) -> [u8; 32] {
+    let mut factor = [0u8; 32];
+    for (i, b) in [actor.account_id.value().as_slice(), actor.program_account_id.value().as_slice(), &block.to_le_bytes()].concat().into_iter().enumerate() {
+        factor[i % 32] = factor[i % 32].wrapping_mul(31).wrapping_add(b);
+    }
+    factor
+}
+
+/// A private tx: its root, the public actors it reaches, the public signers, and the private
+/// accounts it spends.
+pub struct PrivateTx<'a> {
+    pub root: Actor,
+    pub public: Vec<Actor>,
+    pub signers: &'a [&'a Key],
+    pub witnesses: Vec<PrivateWitness>,
+    /// The programs it runs: every program a message reaches.
+    pub programs: &'a [(AccountId, &'static [u8])],
+}
+
 impl Chain {
-    /// A private account that exists from genesis with these shards (e.g. token balances).
-    pub fn private_account(&mut self, keys: Keys, shards: &[(AccountId, lee_core::account::ShardData)]) -> PrivateAccount {
+    /// A private account that exists from genesis with these actor states (e.g. token balances).
+    pub fn private_account(&mut self, keys: Keys, states: &[(AccountId, ActorState)]) -> PrivateAccount {
         let id = keys.id();
-        let mut account = Account { nonce: Nonce::private_account_nonce_init(&id), ..Account::default() };
-        for (program, data) in shards {
-            account = account.with_shard(*program, data.clone());
+        // Not the default account: an update of that spends the initialization nullifier.
+        let mut account = Account { nonce: lee_core::account::Nonce(1), ..Account::default() };
+        for (program, data) in states {
+            account = account.with_actor_state(*program, data.clone());
         }
-        self.state = self.state.clone().with_private_accounts([(
-            Commitment::new(&id, &account),
-            lee_core::Nullifier::for_account_initialization(&id),
-        )]);
+        self.state = self
+            .state
+            .clone()
+            .with_private_accounts([(Commitment::new(&id, &account), Nullifier::for_account_initialization(&id, &keys.nsk()))]);
         PrivateAccount { keys, account }
     }
 
-    /// Proves a private tx calling `program`, with every program it may chain-call in `deps`.
-    pub fn prove<I: BorshSerialize>(
-        &self,
-        program: AccountId,
-        elf: &'static [u8],
-        deps: &[(AccountId, &'static [u8])],
-        selectors: Vec<(AccountId, AccountId)>,
-        witnesses: Vec<PrivateWitness>,
-        instruction: I,
-    ) -> Result<PrivacyPreservingTransaction> {
-        self.prove_signed(program, elf, deps, selectors, &[], witnesses, instruction)
-    }
-
-    /// [`Self::prove`] with public accounts signing too (a public payer, as in a shield).
-    #[allow(clippy::too_many_arguments, reason = "the parts of one private tx")]
-    pub fn prove_signed<I: BorshSerialize>(
-        &self,
-        program: AccountId,
-        elf: &'static [u8],
-        deps: &[(AccountId, &'static [u8])],
-        selectors: Vec<(AccountId, AccountId)>,
-        signers: &[&PrivateKey],
-        witnesses: Vec<PrivateWitness>,
-        instruction: I,
-    ) -> Result<PrivacyPreservingTransaction> {
+    /// Proves `tx` sending `message` to its root. Async messages to the tx's own private accounts
+    /// are delivered in it (promoted). A private sender crossing to the public side is presented
+    /// under a blinded alias, fresh per tx and actor: its own address would publish the account.
+    pub fn prove<M: BorshSerialize>(&self, tx: PrivateTx<'_>, message: M) -> Result<PrivacyPreservingTransaction> {
+        let signer_ids: Vec<AccountId> = tx.signers.iter().map(|k| addr(k)).collect();
+        let mut public: Vec<Actor> = vec![];
+        let privates: BTreeSet<AccountId> = tx.witnesses.iter().map(PrivateWitness::account_id).collect();
+        // Each private account, and every address its witness opens.
+        let reached: BTreeSet<AccountId> = tx
+            .witnesses
+            .iter()
+            .flat_map(|w| {
+                let id = w.account_id();
+                std::iter::once(id).chain(w.address_openings.iter().map(move |f| id.blinded(f)))
+            })
+            .collect();
+        if !privates.contains(&tx.root.account_id) {
+            public.push(tx.root);
+        }
+        for actor in tx.public {
+            if !public.contains(&actor) {
+                public.push(actor);
+            }
+        }
+        let actors: Vec<(Actor, Authority)> = public
+            .iter()
+            .map(|a| (*a, if signer_ids.contains(&a.account_id) { Authority::Signer } else { Authority::None }))
+            .collect();
+        let states: HashMap<Actor, ActorState> =
+            public.iter().map(|a| (*a, self.state.get_account_by_id(a.account_id).data.actor_state(a.program_account_id).clone())).collect();
         let load = |elf: &'static [u8]| Program::new(Cow::Borrowed(elf)).expect("a valid guest");
-        let deps: HashMap<_, _> = deps.iter().map(|(id, elf)| (*id, load(elf))).collect();
-        let with_deps = ProgramWithDependencies::new(load(elf), program, deps);
+        let programs: ProgramCatalog = tx.programs.iter().map(|(id, elf)| (*id, load(elf))).collect();
+        let input = ProvingInput {
+            root: TransactionEntry::Sync(RootCall { to: tx.root, message: Program::serialize_message(message)? }),
+            claims: vec![],
+            fee: None,
+            public_context: PublicExecutionContext::new(actors, signer_ids.iter().copied()),
+            private_witnesses: tx.witnesses,
+            dummy_inputs: vec![],
+            ciphertext_padding: None,
+            recoveries: vec![],
+            private_promotions: BTreeSet::new(),
+        };
         let (output, proof) = execute_and_prove(
-            ProvingInput {
-                shard_selectors: selectors.into_iter().map(|(a, p)| ProgramShardSelector::new(a, p)).collect(),
-                signers: signers.iter().map(|k| addr(k)).collect(),
-                private_witnesses: witnesses,
-                instruction_data: Program::serialize_instruction(instruction)?,
-                ..Default::default()
-            },
-            &with_deps,
+            input,
+            &Simulation { public_actor_states: states, admitted_accounts: None },
+            &programs,
+            |actor: Actor| SenderPresentation::Blinded(blinding(self.block(), &actor)),
+            |_: Placement, body: &lee::MessageBody| reached.contains(&body.to.account_id),
+            no_seal,
         )?;
-        let nonces = signers.iter().map(|k| self.state.get_account_by_id(addr(k)).nonce).collect();
-        let message = Message::from_circuit_output(nonces, output);
-        let witness_set = WitnessSet::for_message(&message, proof, signers);
+        let nonces: BTreeMap<AccountId, _> = signer_ids.iter().map(|id| (*id, self.state.get_account_by_id(*id).nonce)).collect();
+        let message = Message { admission_evidence: self.evidence(&public, &signer_ids), ..Message::from_circuit_output(nonces.clone(), output) };
+        let signers: Vec<Signer> = tx
+            .signers
+            .iter()
+            .map(|k| Signer::new(k, nonces[&addr(k)], KeyType::Schnorr, KeyType::Schnorr))
+            .collect();
+        let witness_set = WitnessSet::sign(&message, proof, &self.state.zone(), &signers);
         Ok(PrivacyPreservingTransaction::new(message, witness_set))
     }
 
-    /// Settles as the sequencer would: deferred public effects re-run against current state.
+    /// Settles as the sequencer would: the public part re-runs against current state.
     pub fn settle(&mut self, tx: &PrivacyPreservingTransaction) -> Result<()> {
         let block = self.next_block();
         self.state.transition_from_privacy_preserving_transaction(tx, block, self.now)?;

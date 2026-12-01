@@ -63,9 +63,9 @@ source "$ENV"
 if [[ -z "${PAYER:-}" ]]; then
   [[ $NETWORK == localnet ]] || { echo "no PAYER in $DEPLOY_ENV" >&2; exit 1; }
   # Genesis account CbgR6t… (scripts/localnet.md).
-  "$W" account import public --private-key 7f273098f25b71e6c005a9519f2678da8d1c7f01f6a27778e2d9948abdf901fb < /dev/null > /dev/null
-  echo "PAYER=Public/CbgR6tj5kWx5oziiFptM7jMvrQeYY3Mzaao6ciuhSr2r" >> "$DEPLOY_ENV"
-  PAYER=Public/CbgR6tj5kWx5oziiFptM7jMvrQeYY3Mzaao6ciuhSr2r
+  "$W" account import public --secret 10a26a9aec7d34b82364eeae45c5294dbb0a764b000b94eeb9b58511dc487c4d < /dev/null > /dev/null
+  echo "PAYER=Public/7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain" >> "$DEPLOY_ENV"
+  PAYER=Public/7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain
 fi
 BALANCE=$(native_balance "$PAYER")
 echo "payer $PAYER holds $BALANCE native" >&2
@@ -143,14 +143,16 @@ if [[ -z "${LENDING:-}" ]]; then
   record_cmd LENDING bos lending deploy --payer "$PAYER"
 fi
 if [[ -z "${LENDING_CONFIGURED:-}" ]]; then
-  step "lending: init (payer is admin and fee recipient), LLTV 80%, the IRM, the token bytecode"
+  step "lending: init (payer is admin and fee recipient), LLTV 80%, the IRM, the three tokens"
   CONFIG=$("$BOS_BIN" lending config --lending "$LENDING" 2> /dev/null || true)
   grep -q '^admin' <<< "$CONFIG" \
     || bos lending init --lending "$LENDING" --admin "$PAYER" --fee-recipient "$PAYER" --payer "$PAYER" > /dev/null
   CONFIG=$("$BOS_BIN" lending config --lending "$LENDING" 2> /dev/null)
   grep -q '^lltv' <<< "$CONFIG" || bos lending enable-lltv --lending "$LENDING" --admin "$PAYER" --lltv 80% --payer "$PAYER" > /dev/null
   grep -q '^irm' <<< "$CONFIG" || bos lending enable-irm --lending "$LENDING" --admin "$PAYER" "${IRM[@]}" --payer "$PAYER" > /dev/null
-  grep -q '^asset bytecode' <<< "$CONFIG" || bos lending enable-asset --lending "$LENDING" --admin "$PAYER" --of "$USDC" --payer "$PAYER" > /dev/null
+  for asset in "$USDC" "$WETH" "$WBTC"; do
+    grep -q "^asset ${asset#Public/}" <<< "$CONFIG" || bos lending enable-asset --lending "$LENDING" --admin "$PAYER" --of "$asset" --payer "$PAYER" > /dev/null
+  done
   record LENDING_CONFIGURED 1
 fi
 if [[ -z "${WETH_MARKET:-}" ]]; then

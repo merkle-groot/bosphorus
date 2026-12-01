@@ -12,3 +12,4 @@ path = "src/bin/oracle.rs"
 borsh.workspace = true
 lee_core.workspace = true
 bosphorus-oracle.workspace = true
+bosphorus-core.workspace = true

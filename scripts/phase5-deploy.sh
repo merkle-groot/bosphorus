@@ -32,8 +32,8 @@ source "$DEPLOY_ENV"
 if [[ -z "${PAYER:-}" ]]; then
   if [[ $NETWORK == localnet ]]; then
     # Genesis account CbgR6t… (scripts/localnet.md).
-    "$W" account import public --private-key 7f273098f25b71e6c005a9519f2678da8d1c7f01f6a27778e2d9948abdf901fb < /dev/null > /dev/null
-    record PAYER Public/CbgR6tj5kWx5oziiFptM7jMvrQeYY3Mzaao6ciuhSr2r
+    "$W" account import public --secret 10a26a9aec7d34b82364eeae45c5294dbb0a764b000b94eeb9b58511dc487c4d < /dev/null > /dev/null
+    record PAYER Public/7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain
   else
     record_cmd PAYER new_account public Public
   fi
@@ -83,7 +83,9 @@ if [[ -z "${LENDING_CONFIGURED:-}" ]]; then
   CONFIG=$("$BOS_BIN" lending config --lending "$LENDING" 2> /dev/null)
   grep -q '^lltv' <<< "$CONFIG" || bos lending enable-lltv --lending "$LENDING" --admin "$PAYER" --lltv 80% --payer "$PAYER" > /dev/null
   grep -q '^irm' <<< "$CONFIG" || bos lending enable-irm --lending "$LENDING" --admin "$PAYER" "${IRM[@]}" --payer "$PAYER" > /dev/null
-  grep -q '^asset bytecode' <<< "$CONFIG" || bos lending enable-asset --lending "$LENDING" --admin "$PAYER" --of "$TKA" --payer "$PAYER" > /dev/null
+  for asset in "$TKA" "$TKB"; do
+    grep -q "^asset ${asset#Public/}" <<< "$CONFIG" || bos lending enable-asset --lending "$LENDING" --admin "$PAYER" --of "$asset" --payer "$PAYER" > /dev/null
+  done
   record LENDING_CONFIGURED 1
 fi
 if [[ -z "${MARKET:-}" ]]; then

@@ -1,71 +1,58 @@
+use bosphorus_token::{Config, Message, config_id, config_seed, decode_balance, encode_balance};
 use lee_core::{
-    account::ShardData,
-    program::{Plan, PlanInput, run_program},
+    account::Actor,
+    program::{ReceiveInput, Response, StateReply, SyncMessage},
 };
-use bosphorus_token::{Config, Effect, Instruction, config_id, decode_balance, encode_balance};
 
-fn main() {
-    run_program(plan, apply)
+lee_core::actor_entrypoint!(handle);
+
+fn balance(input: &ReceiveInput) -> u128 {
+    decode_balance(&input.pre_state).expect("non-canonical balance")
 }
 
-fn plan(input: &PlanInput, instruction: Instruction) -> Plan {
-    let this = input.self_account_id;
-    for account in &input.accounts {
-        assert_eq!(account.program_account_id, this, "every account must select this token's shard");
-    }
-    let mut plan = Plan::new(input);
-    match instruction {
-        Instruction::Transfer { amount } => {
-            // Same rules as the native token.
-            let [from, to] = input.accounts.as_slice() else { panic!("transfer takes [from, to]") };
-            assert_ne!(from.account_id, to.account_id, "transfer to self");
-            assert!(from.is_authorized, "sender is not authorised");
-            plan.effect(from, &Effect::Debit(amount));
-            plan.effect(to, &Effect::Credit(amount));
+fn handle(input: &ReceiveInput, message: Message) -> Response {
+    let this = input.receiver.program_account_id;
+    let at = input.receiver.account_id;
+    match message {
+        // Same rules as the native token.
+        Message::Transfer { to, amount } => {
+            assert!(input.is_authorized(), "sender is not authorised");
+            assert_ne!(at, to, "transfer to self");
+            let post = balance(input).checked_sub(amount).expect("insufficient balance");
+            Response::set_state(encode_balance(post)).send_async(Actor::new(to, this), &Message::Credit(amount))
         }
-        Instruction::Init { mint_authority, decimals } => {
-            let [instance, config] = input.accounts.as_slice() else { panic!("init takes [instance, config]") };
-            assert_eq!(instance.account_id, this, "first account must be this token's header");
-            assert!(instance.is_authorized, "the header account must sign init");
-            assert_eq!(config.account_id, config_id(&this), "wrong config account");
-            plan.effect(config, &Effect::Init(Config { mint_authority, decimals, total_supply: 0 }));
+        Message::Credit(amount) => {
+            assert!(input.from_own_program(), "a credit comes from this token only");
+            Response::set_state(encode_balance(balance(input).checked_add(amount).expect("balance overflow")))
         }
-        Instruction::Mint { amount } => {
-            let [authority, config, to] = input.accounts.as_slice() else {
-                panic!("mint takes [authority, config, to]")
-            };
-            assert!(authority.is_authorized, "mint authority must sign");
-            assert_eq!(config.account_id, config_id(&this), "wrong config account");
-            plan.effect(config, &Effect::Mint { authority: authority.account_id, amount });
-            plan.effect(to, &Effect::Credit(amount));
+        Message::ReadState => {
+            let reader = input.from.expect("a read replies to its sender");
+            Response::keep_state().send(SyncMessage::new(reader, &StateReply::from(input)).with_lent_grant(input))
         }
-    }
-    plan
-}
-
-fn apply(effect: Effect, pre_data: &[u8]) -> Option<ShardData> {
-    match effect {
-        Effect::Debit(amount) => {
-            let balance = decode_balance(pre_data).expect("non-canonical balance");
-            Some(encode_balance(balance.checked_sub(amount).expect("insufficient balance")))
+        Message::Init { mint_authority, decimals } => {
+            assert_eq!(at, this, "init runs on this token's header account");
+            assert!(input.is_authorized(), "the header account must sign init");
+            let config = Config { mint_authority, decimals, total_supply: 0 };
+            let to = Actor::new(config_id(&this), this);
+            Response::keep_state().send(SyncMessage::new(to, &Message::InitConfig(config)).with_pda_seeds([config_seed()]))
         }
-        Effect::Credit(amount) => {
-            let balance = decode_balance(pre_data).expect("non-canonical balance");
-            Some(encode_balance(balance.checked_add(amount).expect("balance overflow")))
+        Message::Mint { to, amount } => {
+            assert!(input.is_authorized(), "mint authority must sign");
+            let config = Actor::new(config_id(&this), this);
+            Response::keep_state().send_sync(config, &Message::MintBy { authority: at, to, amount })
         }
-        Effect::Init(config) => {
-            assert!(pre_data.is_empty(), "token already initialised");
-            Some(shard(borsh::to_vec(&config).unwrap()))
+        Message::InitConfig(config) => {
+            assert_eq!(input.from, Some(Actor::new(this, this)), "only the header initialises");
+            assert!(input.pre_state.is_empty(), "token already initialised");
+            Response::set_state(borsh::to_vec(&config).unwrap())
         }
-        Effect::Mint { authority, amount } => {
-            let mut config: Config = borsh::from_slice(pre_data).expect("token not initialised");
+        Message::MintBy { authority, to, amount } => {
+            assert!(input.from_own_program(), "a mint comes from this token only");
+            assert_eq!(at, config_id(&this), "not the config");
+            let mut config: Config = borsh::from_slice(&input.pre_state).expect("token not initialised");
             assert_eq!(authority, config.mint_authority, "not the mint authority");
             config.total_supply = config.total_supply.checked_add(amount).expect("supply overflow");
-            Some(shard(borsh::to_vec(&config).unwrap()))
+            Response::set_state(borsh::to_vec(&config).unwrap()).send_async(Actor::new(to, this), &Message::Credit(amount))
         }
     }
-}
-
-fn shard(bytes: Vec<u8>) -> ShardData {
-    ShardData::try_from(bytes).expect("config fits a shard")
 }
