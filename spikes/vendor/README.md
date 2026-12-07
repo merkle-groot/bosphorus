@@ -1,5 +1,34 @@
 # GPU proving on Apple Silicon (vendored risc0 crates)
 
+**2026-12-01: ported to risc0 3.1 / LEZ v0.4.1.** Our patches were replayed (three-way, git
+cherry-pick) from 3.0.x onto risc0-zkp 3.0.6, risc0-circuit-{rv32im,recursion,keccak} 4.1.0 and
+risc0-sys 1.5.1; only the `risc0-zkp` version pins conflicted. Both circuits changed in 4.1.0 (new
+`poly_ext.rs`, rv32im's `steps.cu` halved), so the constraint kernels regenerate at build time as
+before and `kernels/rv32im_accum.metal` was regenerated from 4.1.0 (`tools/port_accum.py`). LEZ
+v0.4's private proving moved into crate-private code (simulation, presentations, promotions), so
+`bosphorus-prover` no longer replaces `execute_and_prove`: it is risc0's default prover, through a
+hook in a vendored `risc0-zkvm` 3.1.0 (table below), and LEZ's code runs unchanged. Guest calls
+(`prove(env, elf)`, composite) are only executed and their sessions kept on the thread; the
+circuit's call proves everything on the schedule below.
+
+Results (real borrow, `real_proof_borrow`, M1 Air): **44.7–46.2 s** (stock risc0 3.1: 919.6 s;
+one lane: 48.6 s; po2-17 segments beside a po2-19 one, the old schedule: 62.4 s, so
+`R0_LIGHT_PO2` now defaults to 0). Same 226,010-byte tx. The 4.1.0 circuit splits into two po2-19
+segments and one po2-18 (was three po2-19). Two fixes the port needed: risc0 4.1.0 zeroizes
+`INVALID` accumulator cells before the prefix sums (our Rust phases 2–3 in
+`risc0-circuit-rv32im/src/prove/hal/metal.rs` now do too: without it the field asserts or the NTT
+gets a non-canonical value), and a first replay with plain `rsync` silently kept 4.0.x files of the
+same size (`control_id.rs`: "control_id mismatch" on the first lift); redone with `rsync -c`, each
+crate now differs from upstream only in our files (`diff -rq` against `~/.cargo/registry`).
+
+**Guest image ids drift again** (same cause as below: `risc0-zkp`/`risc0-zkvm` source paths in the
+guests' panic locations; the code is unchanged). Accepted this time: nothing is deployed on the v0.4
+testnet yet, so deploy from this build; the localnet's v0.4 programs need a redeploy.
+
+Runtime: `env -u RISC0_DEV_MODE RISC0_KECCAK_PO2=14` (`client::proving::configure` sets the po2 for
+hosts; the tests need it in the environment). Build: `PATH=~/.local/xcrun-shim:$PATH` (STATUS.md).
+Everything after this paragraph is the 3.0.x history unless it says otherwise.
+
 Status 2026-10-25 (late evening), **uncommitted**, on top of `d2a5d27`. First goal: a private op
 proven in under a minute on the M1 Air (8 GB); then the user asked for under 30 s, and after the
 floor analysis below, for the ~40–45 s that was reachable. A Codex session started this (Metal
@@ -181,12 +210,13 @@ constraint command buffer. `R0_METAL_STATS=1` = threads per threadgroup by kerne
 
 | Crate | From | Changes |
 |---|---|---|
-| `prover` (`bosphorus-prover`, new) | Claude | `execute_and_prove` on our schedule (above): LEZ's backend with guests executed, the circuit with a keccak coprocessor callback, the job graph and two lanes |
-| `risc0-circuit-rv32im` | 4.0.4 via [risc0-metal-hybrid](https://github.com/AnubisQuantumCipher/risc0-metal-hybrid) (see its `NOTICE`, `metal-hybrid.diff`), by Codex | Metal lane for generic STARK ops. `R0_METAL_FULL=1` sends `eval_check` to `risc0-metal`. Claude: `DEFAULT_SEGMENT_LIMIT_PO2` from `R0_SEGMENT_PO2` at compile time (`src/execute/mod.rs`); accumulate phase 1 on the GPU and phases 2–3 here (`src/prove/hal/metal.rs`); the witness and trace dropped after the accum commit (−660 MB at po2 19); the group cache cleared per segment; timeline spans |
-| `risc0-circuit-recursion` 4.0.4, `risc0-circuit-keccak` 4.0.5 | Codex | `metal_hybrid.rs` lanes, same `R0_METAL_FULL` switch. Claude: the control group through `commit_group_cached`, keyed by an FNV hash of the program's code; timeline spans |
+| `prover` (`bosphorus-prover`, new) | Claude | Our schedule (above). Since 3.1: a `risc0_zkvm::Prover` installed with `install()`; guests executed (fake receipt back to LEZ, session kept per thread), the circuit executed with its keccak requests taken from `Session::pending_keccaks`, the job graph and two lanes |
+| `risc0-zkvm` 3.1.0 | crates.io copy, by Claude (2026-12-01) | Host only, so guest images don't change: `set_default_prover_hook` (`default_prover()` asks it first), `Session::pending_keccaks` public, `ProveInfo::new` |
+| `risc0-circuit-rv32im` | 4.0.4 (now 4.1.0) via [risc0-metal-hybrid](https://github.com/AnubisQuantumCipher/risc0-metal-hybrid) (see its `NOTICE`, `metal-hybrid.diff`), by Codex | Metal lane for generic STARK ops. `R0_METAL_FULL=1` sends `eval_check` to `risc0-metal`. Claude: `DEFAULT_SEGMENT_LIMIT_PO2` from `R0_SEGMENT_PO2` at compile time (`src/execute/mod.rs`); accumulate phase 1 on the GPU and phases 2–3 here (`src/prove/hal/metal.rs`); the witness and trace dropped after the accum commit (−660 MB at po2 19); the group cache cleared per segment; timeline spans |
+| `risc0-circuit-recursion` 4.0.4, `risc0-circuit-keccak` 4.0.5 (both now 4.1.0) | Codex | `metal_hybrid.rs` lanes, same `R0_METAL_FULL` switch. Claude: the control group through `commit_group_cached`, keyed by an FNV hash of the program's code; timeline spans |
 | `risc0-metal` | Codex's crate, generator rewritten by Claude | `generate.py` turns each verifier polynomial (`poly_ext.rs`) into Metal kernels: the nested `AndEqz`/`AndCond` sum flattened into terms `c·x·mix^e`, split into ~400-op kernels that recompute what they need, storing a value in scratch only if recomputing it costs ≥ `R0_METAL_STORE` ops. The same terms become `NAME_neon.c` (4 points per vector, bigger stages, every cross-stage value stored; `kernels/neon.h`), built with `cc`. `src/lib.rs` runs the GPU tiles without waiting while CPU threads take the top of the domain in 2,048-point chunks; `rv32im_accum` runs the ported accumulate kernel (`kernels/rv32im_accum.metal`, `kernels/accum.h`, `tools/port_accum.py`). `generate_v1.py` is Codex's original, kept for reference: it no longer matches `lib.rs`. `tools/` has the profile, timeline and run scripts |
-| `risc0-zkp` 3.0.4 | crates.io copy, by Claude | Metal HAL: fused NTT (`fast_expand_evaluate`, `fast_interpolate`), one kernel library, pipeline cache and NTT twiddle tables per process (`shared()`), `zk_shift` from tables, the process-wide HAL lock opt-in, `live_hals()`. Prover: narrow all-zero groups committed through `PolyGroup::zeros` and `MerkleTreeProver::uniform` (one hash per tree layer, no node buffer), `commit_group_cached`/`clear_group_cache` (thread-local). `timeline.rs` (`R0_TL`) |
-| `risc0-sys` 1.5.0 | already vendored (Xcode 27 fix) | `ntt_fast.metal` (new), `poseidon2.metal` (sponge loader with constant indices, ×2/×4 as additions; Claude, late evening: Shoup products for the internal diagonal with compile-time constants), `fp.h`/`fpext.h` shadowing risc0-build-kernel's with a 3-multiply Montgomery product (declared as deps in `build.rs` so the kernel cache notices). Claude, evening: `multi_poly_eval` sums `c(256j+t)·y^n` with a threadgroup table of `y^n` (y = x^256), ~4.3 products per coefficient instead of ~24; `zk_shift_table` |
+| `risc0-zkp` 3.0.4 (now 3.0.6) | crates.io copy, by Claude | Metal HAL: fused NTT (`fast_expand_evaluate`, `fast_interpolate`), one kernel library, pipeline cache and NTT twiddle tables per process (`shared()`), `zk_shift` from tables, the process-wide HAL lock opt-in, `live_hals()`. Prover: narrow all-zero groups committed through `PolyGroup::zeros` and `MerkleTreeProver::uniform` (one hash per tree layer, no node buffer), `commit_group_cached`/`clear_group_cache` (thread-local). `timeline.rs` (`R0_TL`) |
+| `risc0-sys` 1.5.0 (now 1.5.1) | already vendored (Xcode 27 fix) | `ntt_fast.metal` (new), `poseidon2.metal` (sponge loader with constant indices, ×2/×4 as additions; Claude, late evening: Shoup products for the internal diagonal with compile-time constants), `fp.h`/`fpext.h` shadowing risc0-build-kernel's with a 3-multiply Montgomery product (declared as deps in `build.rs` so the kernel cache notices). Claude, evening: `multi_poly_eval` sums `c(256j+t)·y^n` with a threadgroup table of `y^n` (y = x^256), ~4.3 products per coefficient instead of ~24; `zk_shift_table` |
 
 Elsewhere: Codex added `prove` features to `client`, `cli`, `app`, `programs/methods` (in-process
 proving, `client/src/proving.rs` sets `RISC0_PROVER=local`), `real_proof_borrow` in

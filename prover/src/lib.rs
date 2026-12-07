@@ -1,12 +1,16 @@
-//! Proves a private LEE transaction as LEZ v0.3.1's `execute_and_prove` does (same circuit,
-//! same guest images, same succinct receipt), on a schedule of our own.
+//! Proves LEZ v0.4.1's private transactions (same circuit, same guest images, same succinct
+//! receipt) on a schedule of our own.
 //!
-//! LEZ proves each guest the moment it runs, then the circuit's segments, its keccak proof and 13
-//! recursion proofs one after another, so the GPU waits through every CPU-only phase. Here every
-//! guest and the circuit execute first (the circuit's `env::verify` only needs the guests'
+//! LEZ proves each guest the moment it runs, then the circuit's segments, its keccak proofs and
+//! the recursion proofs one after another, so the GPU waits through every CPU-only phase. Here
+//! every guest and the circuit execute first (the circuit's `env::verify` only needs the guests'
 //! claims), then all proofs run from one dependency graph on two threads that share the GPU: a
 //! po2-19 segment runs alone or beside a small segment (it needs most of the 8 GB), anything else
 //! in pairs, the job with the longest chain behind it first.
+//!
+//! It plugs in under LEZ as risc0's default prover (`install`; our risc0-zkvm has the hook), so
+//! LEZ's `execute_and_prove` and the wallet run unchanged: a guest LEZ asks to prove is only
+//! executed, and its session kept for the circuit's proof, which proves everything.
 
 use std::{
     cell::RefCell,
@@ -17,34 +21,14 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow, bail, ensure};
-use lee::{
-    AccountId, Cycles, PRIVACY_PRESERVING_CIRCUIT_ELF,
-    error::{InvalidProgramBehaviorError, LeeError},
-    native_token::{self, NATIVE_TOKEN_PROGRAM_ID},
-    privacy_preserving_transaction::circuit::{
-        Dependency, ProgramKind, ProgramWithDependencies, Proof, ProvingInput,
-    },
-    program::Program,
-};
-use lee_core::{
-    PrivacyPreservingCircuitInput, PrivacyPreservingCircuitOutput, ProgramImageWitness, ProvenCall,
-    ShadowProgramWitness,
-    execution_state::{Backend, DeferPublicEffects, ExecutionState, RootCall},
-    from_frame,
-    program::{ApplyInput, ApplyOutput, GuestOutput, PlanInput, PlanOutput, ProgramEvent},
-    to_frame,
-};
+use lee::PRIVACY_PRESERVING_CIRCUIT_ELF;
 use risc0_zkvm::{
-    Assumption, AssumptionReceipt, CoprocessorCallback, ExecutorEnv, ExecutorEnvBuilder, ExecutorImpl,
-    ExitCode, InnerReceipt, MaybePruned, Output, PreflightResults, ProveKeccakRequest, ProverOpts,
-    Receipt, ReceiptClaim, Segment, SegmentReceipt, Session, SuccinctReceipt, Unknown,
-    VerifierContext, get_prover_server,
+    Assumption, ExecutorEnv, ExecutorImpl, ExitCode, FakeReceipt, InnerReceipt, MaybePruned, Output,
+    PreflightResults, ProveInfo, ProveKeccakRequest, Prover, ProverOpts, Receipt, ReceiptClaim,
+    ReceiptKind, Segment, SegmentReceipt, Session, SuccinctReceipt, Unknown, VerifierContext,
+    get_prover_server,
     sha::{Digest, Digestible},
 };
-
-/// Keccak proof size for the circuit: 65 permutations per private account; po2 14 holds 81,
-/// whereas risc0's default 17 proves 131,072 rows. Any supported size verifies the same.
-pub const KECCAK_PO2: u32 = 14;
 
 /// Whether segment proofs run on the GPU: Apple silicon with a Tier-2 Metal device (else the CPU,
 /// with a one-time note on stderr), unless `R0_DISABLE_METAL=1`.
@@ -62,186 +46,65 @@ pub fn warm_up() {
     }
 }
 
-/// Drop-in for `lee::execute_and_prove`. Dev mode (fake proofs) goes straight to LEZ's.
-pub fn execute_and_prove(
-    input: ProvingInput,
-    program_with_dependencies: &ProgramWithDependencies,
-) -> Result<(PrivacyPreservingCircuitOutput, Proof), LeeError> {
-    // `BOSPHORUS_LEZ_PROVE=1`: LEZ's own schedule, for comparisons.
-    if ProverOpts::default().dev_mode() || std::env::var("BOSPHORUS_LEZ_PROVE").is_ok_and(|v| v == "1") {
-        return lee::execute_and_prove(input, program_with_dependencies);
+/// Makes this schedule risc0's default prover for the process. Dev mode (fake proofs) and
+/// `BOSPHORUS_LEZ_PROVE=1` (LEZ's own schedule, for comparisons) still get risc0's.
+pub fn install() {
+    risc0_zkvm::set_default_prover_hook(|| {
+        let lez = ProverOpts::default().dev_mode() || std::env::var("BOSPHORUS_LEZ_PROVE").is_ok_and(|v| v == "1");
+        (!lez).then(|| Rc::new(Schedule) as Rc<dyn Prover>)
+    });
+}
+
+thread_local! {
+    /// The guests executed for the circuit LEZ proves next on this thread (LEZ proves a private
+    /// part on one thread: guests as they run, then the circuit).
+    static GUESTS: RefCell<Vec<Session>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Schedule;
+
+impl Prover for Schedule {
+    fn get_name(&self) -> String {
+        "bosphorus".into()
     }
-    let ProvingInput { shard_selectors, signers, private_witnesses, instruction_data, dummy_inputs, ciphertext_padding } = input;
-    let ProgramWithDependencies { self_account_id: initial_account_id, programs } = program_with_dependencies;
 
-    let root = RootCall {
-        program_account_id: *initial_account_id,
-        shard_selectors,
-        instruction_data,
-        authorized_accounts: signers.into_iter().collect(),
-    };
-    // The circuit's env. `RISC0_KECCAK_PO2`, if set, still wins (read at `build`).
-    let mut env_builder = ExecutorEnv::builder();
-    env_builder.keccak_max_po2(KECCAK_PO2).map_err(|e| LeeError::CircuitProvingError(e.to_string()))?;
-    let mut backend = Executor { programs, env_builder, calls: Vec::new(), guests: Vec::new() };
-    ExecutionState::initialize(root.clone(), &private_witnesses)?.run(&mut backend)?;
-    let Executor { mut env_builder, calls, guests, .. } = backend;
-
-    // As LEZ: every program actually invoked, claimed against its real bytecode identity.
-    let mut program_image_witnesses = Vec::new();
-    let mut shadow_program_witnesses = Vec::new();
-    #[expect(clippy::iter_over_hash_type, reason = "witness order is not significant, as in LEZ")]
-    for (account_id, Dependency { program, kind }) in programs {
-        match kind {
-            ProgramKind::Disclosed => program_image_witnesses
-                .push(ProgramImageWitness::Disclosed { account_id: *account_id, image_id: program.id() }),
-            ProgramKind::Undisclosed { program_header, membership_proof } => {
-                program_image_witnesses.push(ProgramImageWitness::Undisclosed {
-                    account_id: *account_id,
-                    program_header: *program_header,
-                    membership_proof: membership_proof.clone(),
-                })
-            }
-            ProgramKind::Shadow => shadow_program_witnesses.push(ShadowProgramWitness { image_id: program.id() }),
+    fn prove_with_ctx(&self, env: ExecutorEnv<'_>, ctx: &VerifierContext, elf: &[u8], opts: &ProverOpts) -> anyhow::Result<ProveInfo> {
+        if elf == PRIVACY_PRESERVING_CIRCUIT_ELF {
+            ensure!(opts.receipt_kind == ReceiptKind::Succinct, "the circuit is proven succinct");
+            return prove_circuit(env, elf);
         }
-    }
-    let circuit_input = PrivacyPreservingCircuitInput {
-        root,
-        private_witnesses,
-        dummy_inputs,
-        ciphertext_padding,
-        program_image_witnesses,
-        shadow_program_witnesses,
-        calls,
-    };
-    env_builder.write_slice(&to_frame(&borsh::to_vec(&circuit_input)?));
-    // The circuit's keccak proofs come here instead of into the session.
-    let keccaks = Rc::new(RefCell::new(Keccaks::default()));
-    env_builder.coprocessor_callback_ref(keccaks.clone());
-    let env = env_builder.build().map_err(|e| LeeError::CircuitProvingError(e.to_string()))?;
-    let circuit = ExecutorImpl::from_elf(env, PRIVACY_PRESERVING_CIRCUIT_ELF)
-        .and_then(|mut executor| executor.run())
-        .map_err(|e| LeeError::CircuitProvingError(e.to_string()))?;
-    let requests = std::mem::take(&mut keccaks.borrow_mut().0);
-
-    let receipt = prove(circuit, guests, requests).map_err(|e| LeeError::CircuitProvingError(format!("{e:#}")))?;
-    let proof = Proof::from_inner(borsh::to_vec(&receipt.inner)?);
-    let circuit_output: PrivacyPreservingCircuitOutput = borsh::from_slice(
-        from_frame(&receipt.journal.bytes).ok_or_else(|| {
-            LeeError::CircuitOutputDeserializationError("malformed circuit journal frame".to_owned())
-        })?,
-    )
-    .map_err(|e| LeeError::CircuitOutputDeserializationError(e.to_string()))?;
-    Ok((circuit_output, proof))
-}
-
-/// LEZ's proving backend, with each guest executed instead of proven: its claim goes to the
-/// circuit as an assumption and its session is kept for the schedule.
-struct Executor<'programs> {
-    programs: &'programs HashMap<AccountId, Dependency>,
-    env_builder: ExecutorEnvBuilder<'static>,
-    calls: Vec<ProvenCall>,
-    guests: Vec<Session>,
-}
-
-impl<'programs> Backend for Executor<'programs> {
-    type Call = Option<(&'programs Program, ProvenCall)>;
-    type Error = LeeError;
-    type PublicEffects = DeferPublicEffects;
-
-    fn plan(&mut self, input: &PlanInput, _execution: &ExecutionState<'_>) -> Result<(PlanOutput, Self::Call), LeeError> {
-        let self_account_id = input.self_account_id;
-        if self_account_id == NATIVE_TOKEN_PROGRAM_ID {
-            let plan = native_token::plan(input.caller_account_id, &input.accounts, &input.instruction_data)
-                .map_err(InvalidProgramBehaviorError::NativeTransferFailed)?;
-            return Ok((plan, None));
+        // LEZ proves its guests with `prove(env, elf)`, i.e. risc0's default (composite) options.
+        if opts.receipt_kind == ReceiptKind::Composite {
+            return execute_guest(env, elf);
         }
-        let program = &self
-            .programs
-            .get(&self_account_id)
-            .ok_or(InvalidProgramBehaviorError::UndeclaredProgramDependency { program_account_id: self_account_id })?
-            .program;
-        let journal = self.execute(program, |env| Program::write_plan_inputs(input, env))?;
-        let plan = match decode(&journal)? {
-            GuestOutput::Plan(plan) => plan,
-            GuestOutput::Apply(_) => return Err(wrong_entrypoint("plan", "an apply")),
-        };
-        let proven = ProvenCall { plan: plan.clone(), private_apply_outputs: Vec::new() };
-        Ok((plan, Some((program, proven))))
+        get_prover_server(opts)?.prove_with_ctx(env, ctx, elf)
     }
 
-    fn apply(&mut self, call: &mut Self::Call, input: &ApplyInput) -> Result<ApplyOutput, LeeError> {
-        let Some((program, proven)) = call else {
-            return Ok(native_token::apply_output(input).map_err(InvalidProgramBehaviorError::NativeTransferFailed)?);
-        };
-        let journal = self.execute(program, |env| Program::write_apply_inputs(input, env))?;
-        let output = match decode(&journal)? {
-            GuestOutput::Apply(output) => output,
-            GuestOutput::Plan(_) => return Err(wrong_entrypoint("apply", "a plan")),
-        };
-        proven.private_apply_outputs.push(output.clone());
-        Ok(output)
-    }
-
-    fn complete(&mut self, call: Self::Call, _events: Vec<ProgramEvent>, _execution: &ExecutionState<'_>) -> Result<(), LeeError> {
-        self.calls.extend(call.map(|(_, proven)| proven));
-        Ok(())
+    fn compress(&self, opts: &ProverOpts, receipt: &Receipt) -> anyhow::Result<Receipt> {
+        get_prover_server(opts)?.compress(opts, receipt)
     }
 }
 
-impl Executor<'_> {
-    fn execute(
-        &mut self,
-        program: &Program,
-        write: impl FnOnce(&mut ExecutorEnvBuilder) -> Result<(), LeeError>,
-    ) -> Result<Vec<u8>, LeeError> {
-        let mut env_builder = ExecutorEnv::builder();
-        write(&mut env_builder)?;
-        let env = env_builder.build().map_err(|e| LeeError::ProgramProveFailed(e.to_string()))?;
-        let session = ExecutorImpl::from_elf(env, program.elf())
-            .and_then(|mut executor| executor.run())
-            .map_err(|e| LeeError::ProgramProveFailed(e.to_string()))?;
-        check_exit_code(session.exit_code, session.user_cycles)?;
-        let claim = session.claim().map_err(|e| LeeError::ProgramProveFailed(e.to_string()))?;
-        // What `add_assumption(receipt)` gives `env::verify`: the claim, with any control root.
-        self.env_builder.add_assumption(AssumptionReceipt::Unresolved(Assumption {
-            claim: claim.digest(),
-            control_root: Digest::ZERO,
-        }));
-        let journal = session.journal.as_ref().map(|journal| journal.bytes.clone()).unwrap_or_default();
-        self.guests.push(session);
-        Ok(journal)
-    }
+/// Executes a guest and keeps its session; LEZ gets its claim and journal as a fake receipt,
+/// which is all it reads before adding it to the circuit's env as an assumption (the executor
+/// matches assumptions by claim digest).
+fn execute_guest(env: ExecutorEnv<'_>, elf: &[u8]) -> anyhow::Result<ProveInfo> {
+    let session = ExecutorImpl::from_elf(env, elf)?.run()?;
+    let claim = session.claim()?;
+    let journal = session.journal.as_ref().map(|journal| journal.bytes.clone()).unwrap_or_default();
+    let stats = session.stats();
+    GUESTS.with(|guests| guests.borrow_mut().push(session));
+    Ok(ProveInfo::new(Receipt::new(InnerReceipt::Fake(FakeReceipt::new(claim)), journal), stats))
 }
 
-// LEZ's `check_exit_code`, `decode_guest_output` and `wrong_entrypoint` (crate-private there).
-fn check_exit_code(exit_code: ExitCode, cycles: Cycles) -> Result<(), LeeError> {
-    match exit_code {
-        ExitCode::Halted(0) => Ok(()),
-        ExitCode::Halted(code) => Err(LeeError::ProgramExitedWithCode { code, cycles }),
-        ExitCode::Paused(code) => Err(LeeError::ProgramProveFailed(format!("program paused with code {code}"))),
-        _ => Err(LeeError::ProgramProveFailed(format!("unexpected exit {exit_code:?}"))),
-    }
-}
-
-fn decode(journal: &[u8]) -> Result<GuestOutput, LeeError> {
-    let payload = from_frame(journal)
-        .ok_or_else(|| LeeError::ProgramExecutionFailed("malformed program journal frame".to_owned()))?;
-    borsh::from_slice(payload).map_err(|e| LeeError::ProgramExecutionFailed(e.to_string()))
-}
-
-fn wrong_entrypoint(scheduled: &str, returned: &str) -> LeeError {
-    LeeError::ProgramExecutionFailed(format!("scheduled a {scheduled} call but the program returned {returned} output"))
-}
-
-#[derive(Default)]
-struct Keccaks(Vec<ProveKeccakRequest>);
-
-impl CoprocessorCallback for Keccaks {
-    fn prove_keccak(&mut self, request: ProveKeccakRequest) -> anyhow::Result<()> {
-        self.0.push(request);
-        Ok(())
-    }
+fn prove_circuit(env: ExecutorEnv<'_>, elf: &[u8]) -> anyhow::Result<ProveInfo> {
+    let guests = GUESTS.with(|guests| std::mem::take(&mut *guests.borrow_mut()));
+    let mut circuit = ExecutorImpl::from_elf(env, elf)?.run()?;
+    let requests = std::mem::take(&mut circuit.pending_keccaks);
+    let stats = circuit.stats();
+    // LEZ keeps only the outermost context of an error: the rest goes to stderr.
+    let receipt = prove(circuit, guests, requests).inspect_err(|e| eprintln!("[bosphorus-prover] {e:#}"))?;
+    Ok(ProveInfo::new(receipt, stats))
 }
 
 // The schedule.
@@ -288,8 +151,7 @@ struct Work {
 
 impl Work {
     fn add(&mut self, job: Job, deps: Vec<usize>, cost: f64, exclusive: bool, cpu_only: bool) -> usize {
-        let light = matches!(job, Job::Segment(_)) && !exclusive;
-        self.nodes.push(Node { job, deps, cost, exclusive, light, cpu_only });
+        self.nodes.push(Node { job, deps, cost, exclusive, light: false, cpu_only });
         self.nodes.len() - 1
     }
 
@@ -312,6 +174,7 @@ impl Work {
             let scale = (1u64 << po2) as f64 / (1u64 << 19) as f64;
             let preflight = self.add(Job::Preflight(s), vec![], 0.1 * scale, false, true);
             let proof = self.add(Job::Segment(s), vec![preflight], 7.5 * scale + 0.3, po2 >= 19, false);
+            self.nodes[proof].light = po2 <= light_po2();
             let lift = self.add(Job::Lift, vec![proof], 1.9, false, false);
             joined = Some(match joined {
                 None => lift,
@@ -328,7 +191,7 @@ impl Work {
         for r in 0..self.requests.len() {
             let keccak = self.add(Job::Keccak(r), vec![], 2.0, false, false);
             // Up to po2 15 (32k rows) it fits beside a po2-19 segment, off the critical path.
-            self.nodes[keccak].light = self.requests[r].po2 <= 15;
+            self.nodes[keccak].light = self.requests[r].po2 <= 15 && light_po2() > 0;
             let mut to_add = (keccak, 0);
             while let Some(&(older, height)) = peaks.back()
                 && height == to_add.1
@@ -346,6 +209,13 @@ impl Work {
     }
 }
 
+/// The largest segment po2 that runs beside a po2-19 segment, with a keccak proof up to po2 15
+/// (`R0_LIGHT_PO2`). By default nothing does: on risc0 3.1 the borrow took 46.2 s so, 62.4 s with
+/// po2-17 segments alongside (M1 Air, 8 GB: a po2-19 segment needs most of it).
+fn light_po2() -> usize {
+    std::env::var("R0_LIGHT_PO2").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
 fn prove(circuit: Session, guests: Vec<Session>, requests: Vec<ProveKeccakRequest>) -> anyhow::Result<Receipt> {
     let journal = circuit.journal.clone().ok_or_else(|| anyhow!("circuit has no journal: {:?}", circuit.exit_code))?;
     ensure!(circuit.exit_code == ExitCode::Halted(0), "circuit exited with {:?}", circuit.exit_code);
@@ -355,8 +225,11 @@ fn prove(circuit: Session, guests: Vec<Session>, requests: Vec<ProveKeccakReques
     let mut by_claim = HashMap::new();
     for guest in &guests {
         let claim = guest.claim()?.digest();
-        let node = work.session(guest, vec![])?;
-        by_claim.insert(claim, node);
+        // Only what the circuit assumes: a failed attempt may have left other guests behind.
+        if assumptions.iter().any(|a| a.claim == claim) && !by_claim.contains_key(&claim) {
+            let node = work.session(guest, vec![])?;
+            by_claim.insert(claim, node);
+        }
     }
     let keccak = work.keccak_root();
     // Resolve the assumptions in the order the circuit's claim lists them, as risc0 does. The

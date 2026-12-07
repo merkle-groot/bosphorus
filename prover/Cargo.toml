@@ -4,15 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
-# LEZ's `execute_and_prove` on a schedule of our own: the same proof, with guest and circuit
-# proving overlapped on two threads that share the GPU. Host only.
+# LEZ's private proofs on a schedule of our own, as risc0's default prover: the same proof, with
+# guest and circuit proving overlapped on two threads that share the GPU. Host only.
 [dependencies]
 lee = { workspace = true, features = ["prove"] }
-lee_core.workspace = true
 risc0-zkvm = { workspace = true, features = ["prove"] }
 # Already in the graph through risc0-zkvm (patched, spikes/vendor); here only for `gpu()`.
-risc0-circuit-rv32im = { version = "4.0.4", features = ["prove"] }
-borsh.workspace = true
+risc0-circuit-rv32im = { version = "4.1.0", features = ["prove"] }
 anyhow.workspace = true
 
 # `warm_up()`: our Metal constraint kernels (spikes/vendor), already in the graph on Apple silicon.

@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "risc0-zkp"
-version = "3.0.4"
+version = "3.0.6"
 build = "build.rs"
 autolib = false
 autobins = false
@@ -26,13 +26,13 @@ license = "Apache-2.0"
 repository = "https://github.com/risc0/risc0/"
 
 [package.metadata.docs.rs]
-features = [
-    "prove",
-    "std",
-]
 rustdoc-args = [
     "--cfg",
     "docsrs",
+]
+features = [
+    "prove",
+    "std",
 ]
 
 [features]
@@ -118,11 +118,11 @@ version = "1.0"
 version = "0.9.3"
 
 [dependencies.risc0-core]
-version = "3.0.1"
+version = "3.0.2"
 default-features = false
 
 [dependencies.risc0-zkvm-platform]
-version = "2.2.2"
+version = "2.2.3"
 default-features = false
 
 [dependencies.serde]
@@ -180,6 +180,6 @@ version = "1.5"
 optional = true
 
 [target.'cfg(not(target_os = "zkvm"))'.dependencies.risc0-sys]
-version = "1.5.0"
+version = "1.5.1"
 optional = true
 default-features = false

@@ -1153,6 +1153,7 @@ dependencies = [
  "bosphorus-methods",
  "bosphorus-oracle",
  "bosphorus-pool",
+ "bosphorus-prover",
  "bosphorus-token",
  "common",
  "hmac 0.12.1",
@@ -1278,6 +1279,7 @@ dependencies = [
  "bosphorus-lending",
  "bosphorus-oracle",
  "bosphorus-pool",
+ "bosphorus-prover",
  "bosphorus-token",
  "lee",
  "lee_core",
@@ -1334,6 +1336,17 @@ dependencies = [
  "borsh",
  "proptest",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "bosphorus-prover"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lee",
+ "risc0-circuit-rv32im",
+ "risc0-metal",
+ "risc0-zkvm",
 ]
 
 [[package]]
@@ -7566,20 +7579,20 @@ dependencies = [
 [[package]]
 name = "risc0-circuit-keccak"
 version = "4.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b7eacd7699646e47b0f4563304feb13ac5e4ea7ba9e48cf5f950328ded10035"
 dependencies = [
  "anyhow",
  "bytemuck",
  "cfg-if",
  "keccak 0.1.6",
  "liblzma",
+ "metal",
  "paste",
  "rayon",
  "risc0-binfmt",
  "risc0-circuit-keccak-sys",
  "risc0-circuit-recursion",
  "risc0-core",
+ "risc0-metal",
  "risc0-sys",
  "risc0-zkp",
  "tracing",
@@ -7602,8 +7615,6 @@ dependencies = [
 [[package]]
 name = "risc0-circuit-recursion"
 version = "4.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7669f85fd71e871d4de56bdd5964e951132b4e0be39846982fd8517ee66678a9"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -7618,6 +7629,7 @@ dependencies = [
  "risc0-circuit-recursion-sys",
  "risc0-circuit-recursion-zkrs",
  "risc0-core",
+ "risc0-metal",
  "risc0-sys",
  "risc0-zkp",
  "serde",
@@ -7662,8 +7674,6 @@ dependencies = [
 [[package]]
 name = "risc0-circuit-rv32im"
 version = "4.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22ba1052a54888200a31d104e1c560ef6d95965ab8eb801cfa3a3e534b90dca7"
 dependencies = [
  "anyhow",
  "bit-vec",
@@ -7675,6 +7685,7 @@ dependencies = [
  "gdbstub",
  "gdbstub_arch",
  "malachite",
+ "metal",
  "num-derive",
  "num-traits",
  "paste",
@@ -7685,6 +7696,7 @@ dependencies = [
  "risc0-binfmt",
  "risc0-circuit-rv32im-sys",
  "risc0-core",
+ "risc0-metal",
  "risc0-sys",
  "risc0-zkp",
  "serde",
@@ -7747,6 +7759,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "risc0-metal"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "metal",
+ "risc0-zkp",
+]
+
+[[package]]
 name = "risc0-sys"
 version = "1.5.1"
 dependencies = [
@@ -7768,8 +7789,6 @@ dependencies = [
 [[package]]
 name = "risc0-zkp"
 version = "3.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34b077406ce8fcf21a28052958936aa8c8653cd7b00df59a62574811e39bd3ce"
 dependencies = [
  "anyhow",
  "blake2",
@@ -7799,8 +7818,6 @@ dependencies = [
 [[package]]
 name = "risc0-zkvm"
 version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e204f853cb4e40174b1c1fb697cbc79fbd443595311e2d68c33a6a7be7ba6351"
 dependencies = [
  "addr2line",
  "anyhow",

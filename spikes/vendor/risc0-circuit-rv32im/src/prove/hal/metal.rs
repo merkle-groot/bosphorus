@@ -249,7 +249,11 @@ fn prefix_sums(accum: &MetaBuffer<Hal>, cycles: usize) {
         for j in 0..machine_columns - 1 {
             for k in 0..4 {
                 let col = USER_ACCUM_SPLIT + j * 4 + k;
-                unsafe { *at(col, row) = *at(col, row) + prev[k] };
+                // As 4.1.0's ffi.cpp: a column this row's instruction didn't write still holds
+                // `INVALID`, which must count as zero (else a non-canonical value breaks the NTT).
+                let cur = unsafe { *at(col, row) };
+                let cur = if cur.is_valid() { cur } else { Val::ZERO };
+                unsafe { *at(col, row) = cur + prev[k] };
             }
         }
     });

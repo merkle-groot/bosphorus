@@ -209,6 +209,9 @@ impl Chain {
             recoveries: vec![],
             private_promotions: BTreeSet::new(),
         };
+        // Real proofs (`--features prove`) on our schedule, as the wallet's.
+        #[cfg(feature = "prove")]
+        bosphorus_prover::install();
         let (output, proof) = execute_and_prove(
             input,
             &Simulation { public_actor_states: states, admitted_accounts: None },

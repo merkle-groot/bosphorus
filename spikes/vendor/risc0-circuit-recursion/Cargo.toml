@@ -13,9 +13,8 @@
 [package]
 edition = "2021"
 name = "risc0-circuit-recursion"
-version = "4.0.4"
-build = "build.rs"
-exclude = ["src/recursion_zkr.zip"]
+version = "4.1.0"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
@@ -44,17 +43,19 @@ metal = ["prove"]
 prove = [
     "dep:risc0-metal",
     "dep:cfg-if",
-    "dep:downloader",
     "dep:lazy-regex",
+    "dep:liblzma",
+    "dep:phf",
     "dep:rand",
     "dep:rayon",
     "dep:risc0-sys",
     "dep:serde",
     "dep:sha2",
-    "dep:zip",
     "risc0-core/perf",
     "risc0-zkp/prove",
+    "risc0-circuit-recursion-control-zkrs",
     "risc0-circuit-recursion-sys",
+    "risc0-circuit-recursion-zkrs",
     "std",
 ]
 std = ["risc0-zkp/std"]
@@ -72,12 +73,16 @@ default-features = false
 version = "1.0"
 optional = true
 
+[dependencies.phf]
+version = "0.13"
+optional = true
+
 [dependencies.risc0-core]
-version = "3.0.1"
+version = "3.0.2"
 default-features = false
 
 [dependencies.risc0-zkp]
-version = "=3.0.4"
+version = "=3.0.6"
 default-features = false
 
 [dependencies.serde]
@@ -110,22 +115,6 @@ version = "0.1"
 version = "0.3"
 features = ["env-filter"]
 
-[build-dependencies.downloader]
-version = "0.2"
-features = [
-    "rustls-tls",
-    "verify",
-]
-optional = true
-default-features = false
-
-[build-dependencies.hex]
-version = "0.4"
-
-[build-dependencies.sha2]
-version = "0.10"
-optional = true
-
 [target.'cfg(any(target_os="macos", target_os="ios"))'.dependencies.metal]
 version = "0.29"
 
@@ -140,6 +129,14 @@ optional = true
 version = "3.3"
 optional = true
 
+[target.'cfg(not(target_os = "zkvm"))'.dependencies.liblzma]
+version = "0.4"
+features = [
+    "static",
+    "parallel",
+]
+optional = true
+
 [target.'cfg(not(target_os = "zkvm"))'.dependencies.rand]
 version = "0.9.1"
 optional = true
@@ -148,19 +145,23 @@ optional = true
 version = "1.5"
 optional = true
 
+[target.'cfg(not(target_os = "zkvm"))'.dependencies.risc0-circuit-recursion-control-zkrs]
+version = "4.1.0"
+optional = true
+default-features = false
+
 [target.'cfg(not(target_os = "zkvm"))'.dependencies.risc0-circuit-recursion-sys]
-version = "4.0.2"
+version = "4.1.0"
+optional = true
+default-features = false
+
+[target.'cfg(not(target_os = "zkvm"))'.dependencies.risc0-circuit-recursion-zkrs]
+version = "4.1.0"
 optional = true
 default-features = false
 
 [target.'cfg(not(target_os = "zkvm"))'.dependencies.risc0-sys]
-version = "1.5.0"
-optional = true
-default-features = false
-
-[target.'cfg(not(target_os = "zkvm"))'.dependencies.zip]
-version = "2.1"
-features = ["deflate"]
+version = "1.5.1"
 optional = true
 default-features = false
 
