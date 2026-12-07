@@ -104,7 +104,20 @@ if [[ -z "${FAUCET_CONFIGURED:-}" ]]; then
 fi
 if [[ -z "${CUSTODY_FUNDED:-}" ]]; then
   step "faucet: $CUSTODY_NATIVE native into the gas custody $CUSTODY"
-  "$W" auth-transfer send --from "$PAYER" --to "$CUSTODY" --amount "$CUSTODY_NATIVE" < /dev/null > /dev/null
+  # v0.4 only credits an absent account named with evidence: a plain `auth-transfer send` is refused
+  # ("declared public but not admitted"), so the custody PDA is declared by its seed. The message is
+  # borsh `native_token::Message::Transfer { to: CUSTODY, amount }`.
+  TRANSFER=$(python3 - "${CUSTODY#Public/}" "$CUSTODY_NATIVE" <<'PY'
+import sys
+A = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+n = 0
+for c in sys.argv[1]: n = n * 58 + A.index(c)
+print((b'\0' + n.to_bytes(32, 'big') + int(sys.argv[2]).to_bytes(16, 'little')).hex())
+PY
+)
+  CUSTODY_SEED=0x$(printf %s /bosphorus/v1/faucet/custody | shasum -a 256 | cut -d' ' -f1)
+  "$W" program call --program 11111111111111111111111111111111 --message-hex "$TRANSFER" --to "$PAYER:sign" \
+    --actor "pda:${FAUCET#Public/}/$CUSTODY_SEED" --payer "$PAYER" < /dev/null > /dev/null
   record CUSTODY_FUNDED 1
 fi
 
