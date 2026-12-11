@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "core",
     "provenance",
+    "voucher",
     "disclosure",
     "client",
     "app",
@@ -23,6 +24,7 @@ members = [
     "programs/test-caller",
     "programs/methods",
     "prover",
+    "spikes/voucher",
 ]
 # The spikes ran on v0.3.1 (docs/spikes/) and wait for a port of their own.
 exclude = ["spikes/vendor", "spikes/methods", "spikes/harness"]
@@ -51,6 +53,7 @@ proptest = "1.11"
 
 bosphorus-core = { path = "core" }
 bosphorus-provenance = { path = "provenance" }
+bosphorus-voucher = { path = "voucher" }
 bosphorus-disclosure = { path = "disclosure" }
 bosphorus-token = { path = "programs/token/core" }
 bosphorus-oracle = { path = "programs/oracle/core" }

@@ -652,11 +652,25 @@ impl UserKeyChain {
         tip: BlockId,
         blocks: impl Stream<Item = Result<Block>>,
     ) -> Result<()> {
+        self.record_caught_up_from(record, account_id, nsk, 1, tip, blocks).await
+    }
+
+    /// Bosphorus: [`Self::record_caught_up`] for an account with no history before `from`, through
+    /// a history from `from` through `tip`.
+    pub async fn record_caught_up_from(
+        &mut self,
+        record: impl FnOnce(&mut Self) -> Result<()>,
+        account_id: AccountId,
+        nsk: &NullifierSecretKey,
+        from: BlockId,
+        tip: BlockId,
+        blocks: impl Stream<Item = Result<Block>>,
+    ) -> Result<()> {
         let mut recorded = self.clone();
         record(&mut recorded)?;
         let mut index = NullifierIndex::default();
         index.track(account_id, &Account::default(), nsk);
-        recorded.replay(index, false, tip, blocks).await?;
+        recorded.replay(index, false, from, tip, blocks).await?;
         *self = recorded;
         Ok(())
     }
@@ -670,20 +684,21 @@ impl UserKeyChain {
         blocks: impl Stream<Item = Result<Block>>,
     ) -> Result<Self> {
         let index = self.build_latest_nullifier_index();
-        self.replay(index, true, tip, blocks).await?;
+        self.replay(index, true, 1, tip, blocks).await?;
         Ok(self)
     }
 
     // Follows `index`, discovering the notes it does not follow when `discover`, through a history
-    // that must run from genesis through `tip` in order.
+    // that must run from `from` (Bosphorus: was always genesis) through `tip` in order.
     async fn replay(
         &mut self,
         mut index: NullifierIndex,
         discover: bool,
+        from: BlockId,
         tip: BlockId,
         blocks: impl Stream<Item = Result<Block>>,
     ) -> Result<()> {
-        let mut expected = 1..=tip;
+        let mut expected = from..=tip;
         let mut blocks = std::pin::pin!(blocks);
         while let Some(block) = blocks.try_next().await? {
             ensure!(

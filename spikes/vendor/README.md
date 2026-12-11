@@ -278,3 +278,28 @@ recursion 0.47, keccak 3.5; NEON evaluator on all 8 cores: rv32im 5.1, recursion
   (`744b999f…`, 59,768,781 bytes) from another `target/release/build/risc0-circuit-recursion-*/out/`.
 - zsh doesn't word-split `$var`; parameter sweeps in zsh silently ran one config (use `bash -c` or
   `${=var}`).
+
+## `lez-wallet`: LEZ v0.4.1's `wallet` crate
+
+`[patch]`ed in on the LEZ git URL (workspace `Cargo.toml`). Every change is host-side and marked
+"Bosphorus" in the source:
+
+- `BEFORE_SEND` (`src/lib.rs`): a hook called with a tx's hash right before it goes to the
+  sequencer, so an app records it first (findings F10).
+- A 30 s RPC timeout instead of jsonrpsee's 60 (`client_from_config`).
+- **Gas vouchers (V2, 2026-12-08, `docs/spikes/V2-voucher-tools.md`):**
+  - `WalletCore::create_shared_regular_account_from(group, derivation_id, from_block)`: registers a
+    shared regular account that no tx touched before `from_block` (a voucher's mint block). It
+    scans only `from_block..=` the sync cursor for the account's notes, and doesn't call
+    `rewind_skipped_history` even for a joined group. If the cursor is below `from_block` it scans
+    nothing, and the next sync finds the account. Upstream's `create_shared_regular_account` scans
+    `1..=tip`, and for a joined group also rewinds the wallet to block 0. V1 measured ≈5 min for
+    that at ~9.5k blocks. The key chain's `record_caught_up_from` and `replay` take the
+    start block (`src/storage/key_chain.rs`); `record_caught_up` and `rescan` pass 1, so they are
+    unchanged.
+  - `WalletCore::private_headroom_reserve(cycles, wire_bytes)`: the reserve a private tx of that
+    size takes from a payer whose note covers it, at the sequencer's current fee quote. It wraps
+    the private `reserve_pricing`, so the client's voucher payer check follows the base fees.
+  - `WalletCore::private_fee_at_head(cycles, wire_bytes)` (V4 prep): the fee such a tx is
+    charged at the current quote, the least the wallet lets a private payer's note hold (it
+    reserves `min(headroom, note).max(fee_at_head)`). The voucher payer check uses it since V4.

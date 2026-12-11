@@ -37,6 +37,9 @@ struct Args {
     /// The faucet (onboarding), for the `faucet*` methods.
     #[arg(long)]
     faucet: Option<Holder>,
+    /// The gas voucher server's URL, for `voucher_claim`.
+    #[arg(long)]
+    voucher: Option<String>,
 }
 
 /// The original stdout, for the protocol; fd 1 now goes to stderr.
@@ -64,7 +67,7 @@ async fn run() -> Result<()> {
         Some(dir) => dir,
         None => PathBuf::from(std::env::var_os("LEE_WALLET_HOME_DIR").context("set --data-dir or LEE_WALLET_HOME_DIR")?).join("bosphorus-app"),
     };
-    let app = App::open(Config { wallet_home: None, lending: args.lending.id(), data_dir, scan_from: args.scan_from, pool: args.pool.map(Holder::id), faucet: args.faucet.map(Holder::id) }).await?;
+    let app = App::open(Config { wallet_home: None, lending: args.lending.id(), data_dir, scan_from: args.scan_from, pool: args.pool.map(Holder::id), faucet: args.faucet.map(Holder::id), voucher: args.voucher }).await?;
 
     let (lines_tx, mut lines_rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {

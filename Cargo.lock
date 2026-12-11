@@ -1124,6 +1124,7 @@ name = "bosphorus-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "borsh",
  "bosphorus-client",
  "bosphorus-core",
@@ -1131,10 +1132,13 @@ dependencies = [
  "bosphorus-lending",
  "bosphorus-pool",
  "bosphorus-token",
+ "bosphorus-voucher",
  "clap",
  "common",
+ "hex",
  "lee",
  "lee_core",
+ "serde_json",
  "tokio",
 ]
 
@@ -1155,12 +1159,16 @@ dependencies = [
  "bosphorus-pool",
  "bosphorus-prover",
  "bosphorus-token",
+ "bosphorus-voucher",
  "common",
+ "hex",
  "hmac 0.12.1",
+ "key_protocol",
  "lee",
  "lee_core",
  "program_loader_core",
  "rand 0.8.6",
+ "reqwest 0.12.28",
  "risc0-zkvm",
  "sequencer_service_rpc",
  "serde_json",
@@ -1374,6 +1382,18 @@ dependencies = [
  "borsh",
  "bosphorus-token",
  "lee_core",
+]
+
+[[package]]
+name = "bosphorus-voucher"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hmac 0.12.1",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8751,6 +8771,25 @@ dependencies = [
  "log",
  "rand 0.8.6",
  "sha1",
+]
+
+[[package]]
+name = "spike-voucher"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "borsh",
+ "bosphorus-client",
+ "clap",
+ "hex",
+ "key_protocol",
+ "lee",
+ "lee_core",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wallet",
 ]
 
 [[package]]

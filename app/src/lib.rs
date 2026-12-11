@@ -12,7 +12,10 @@
 //! answer), `rejected` (the sequencer refused a tx: nothing was sent), `insufficient_balance`,
 //! `unconfirmed` (a transfer went out but hasn't shown up: don't repeat it before a sync),
 //! `no_pool` (no screened pool configured), `not_approved` (the lots exist but the ASP hasn't
-//! approved enough of them yet), or `failed`.
+//! approved enough of them yet), `no_voucher_server` (no voucher URL configured), `voucher_held`
+//! (this wallet already has its voucher), `voucher_claiming` (a claim is already running), `voucher_unreachable` (the voucher server can't be
+//! reached), the voucher server's own refusals (`empty`, `rate_limited`, `busy`, `expired`, …),
+//! `out_of_fees` (a private op nothing can pay the fee of: refused before the proof), or `failed`.
 
 pub mod jobs;
 
@@ -30,7 +33,7 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use bosphorus_client::{
-    Client, Feed, Holder, LENDING_ELF, ORACLE_ELF, POOL_ELF, Rejected, TOKEN_ELF, hex_id, image_id,
+    Client, Feed, Holder, voucher, LENDING_ELF, ORACLE_ELF, POOL_ELF, Rejected, TOKEN_ELF, hex_id, image_id,
     funds::TransferSent,
     lending::{
         ClaimConfig, Expect, HashType, LeeTransaction, Market, MarketAccounts, MarketId, MarketParams, On, Owner, Position, Prepared, Refusal, Scanner, Sent,
@@ -162,6 +165,10 @@ impl ApiError {
         let code = e.chain().find_map(|cause| {
             if let Some(c) = cause.downcast_ref::<Coded>() {
                 Some(c.code.to_string())
+            } else if let Some(r) = cause.downcast_ref::<voucher::ServerRefused>() {
+                Some(r.code.clone())
+            } else if cause.is::<voucher::Unreachable>() {
+                Some("voucher_unreachable".into())
             } else if let Some(core) = cause.downcast_ref::<bosphorus_core::Error>() {
                 Some(snake_case(&format!("{core:?}")))
             } else if cause.is::<Rejected>() {
@@ -251,6 +258,17 @@ pub struct Config {
     pub pool: Option<AccountId>,
     /// The faucet (onboarding), if any: `faucet*` methods answer `no_faucet` without one.
     pub faucet: Option<AccountId>,
+    /// The gas voucher server's URL, if any: `voucher_claim` answers `no_voucher_server` without
+    /// one. A voucher the wallet already holds pays its private fees either way.
+    pub voucher: Option<String>,
+}
+
+/// The wallet's gas voucher, kept in the data dir (`voucher.json`): the shared account that pays
+/// this wallet's private fees while it can (docs/plan/voucher-plan.md).
+#[derive(Debug, Serialize, Deserialize)]
+struct VoucherFile {
+    account: String,
+    mint_block: u64,
 }
 
 /// Markets found so far, saved so a restart doesn't rescan the chain.
@@ -288,6 +306,10 @@ struct Inner {
     queue: mpsc::UnboundedSender<String>,
     events: broadcast::Sender<Value>,
     scan: tokio::sync::Mutex<MarketScan>,
+    /// The gas voucher, if this wallet holds one ([`VoucherFile`]).
+    voucher: Mutex<Option<AccountId>>,
+    /// What `voucher_claim` is doing (`starting`, `solving`, `registering`, `syncing`), while it runs.
+    claiming_voucher: Mutex<Option<&'static str>>,
     next_id: AtomicU64,
     /// The wallet's and the data dir's, held while the app runs.
     _locks: [fs::File; 2],
@@ -330,6 +352,14 @@ impl App {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(MarketScan { next_block: config.scan_from, markets: vec![] });
+        // A voucher the wallet can't resolve (a restored wallet: the GMS isn't derived from the
+        // phrase) is forgotten; the wallet may claim another.
+        let voucher = fs::read(config.data_dir.join("voucher.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<VoucherFile>(&b).ok())
+            .and_then(|v| v.account.parse::<Holder>().ok())
+            .map(Holder::id)
+            .filter(|id| client.wallet.resolve_private_account(*id).is_some());
         let (queue, rx) = mpsc::unbounded_channel();
         let (events, first_events) = broadcast::channel(256);
         let inner = Arc::new(Inner {
@@ -345,6 +375,8 @@ impl App {
             queue,
             events,
             scan: tokio::sync::Mutex::new(scan),
+            voucher: Mutex::new(voucher),
+            claiming_voucher: Mutex::new(None),
             next_id: AtomicU64::new(0),
             _locks: locks,
         });
@@ -532,6 +564,8 @@ impl App {
                 let asset = token(p.token.as_deref())?;
                 self.move_funds(Move::FaucetClaim { faucet, asset, claimer: holder(&p.claimer)?, to: holder(&p.to)? }).await
             }
+            "voucher" => self.voucher().await,
+            "voucher_claim" => self.voucher_claim().await,
             // The view's own state (onboarding progress), kept with the jobs: `{"set"?: {...}}` replaces
             // it; answers the state.
             "ui_state" => {
@@ -617,14 +651,17 @@ impl App {
             .filter(|(id, _)| !sub(id))
             .map(|(id, _)| (id, storage.labels_for_account(id).map(ToString::to_string).collect::<Vec<_>>()))
             .collect();
+        let gas = *self.inner.voucher.lock().expect("voucher lock");
         let mut out = vec![];
         for (id, labels) in ids {
+            // The gas voucher pays fees only: a view shows it as such, never as an account to pick.
+            let is_voucher = matches!(id, wallet::account::AccountIdWithPrivacy::Private(a) if Some(a) == gas);
             // Private balances are as of the last sync (`synced_block`).
             let native = match id {
                 wallet::account::AccountIdWithPrivacy::Public(a) => client.native(Holder::Public(a)).await.ok(),
                 wallet::account::AccountIdWithPrivacy::Private(a) => client.native(Holder::Private(a)).await.ok(),
             };
-            out.push(json!({ "account": id.to_string(), "labels": labels, "native": native.map(|n| n.to_string()) }));
+            out.push(json!({ "account": id.to_string(), "labels": labels, "native": native.map(|n| n.to_string()), "voucher": is_voucher }));
         }
         Ok(Value::Array(out))
     }
@@ -791,6 +828,8 @@ impl App {
     /// the hash), never one that invites sending again while it may still land.
     async fn move_funds(&self, m: Move) -> Result<Value> {
         let _heavy = self.inner.heavy.lock().await;
+        // A private payer means no public account signs it.
+        self.inner.choose_payer(&mut *self.inner.client.write().await, m.private_payer(), false).await?;
         let marked = Arc::new(Mutex::new(None::<HashType>));
         let sent = {
             let client = self.inner.client.read().await;
@@ -875,6 +914,93 @@ impl App {
             "fee_reserve": reserve.to_string(),
             "drops": drops,
         }))
+    }
+
+    // ---- the gas voucher (docs/plan/voucher-plan.md) ----------------------------------------
+
+    /// `{"server", "account", "native", "fee", "reserve", "pays", "claiming"}`: the voucher
+    /// server's URL (null without one); the wallet's voucher (null without one), its note (as of
+    /// the last sync; pending refunds don't count), a private op's fee now and the note the voucher
+    /// needs to pay it (`reserve`: the fee and a margin, `Client::voucher_threshold`); `pays`:
+    /// whether the voucher would pay the next private fee; `claiming`: what `voucher_claim` is
+    /// doing, if it runs.
+    async fn voucher(&self) -> Result<Value> {
+        let client = self.inner.client.read().await;
+        let account = *self.inner.voucher.lock().expect("voucher lock");
+        let native = match account {
+            Some(v) => Some(client.native(Holder::Private(v)).await?),
+            None => None,
+        };
+        let (fee, reserve) = match account {
+            Some(_) => (client.private_op_fee().await.ok(), client.voucher_threshold().await.ok()),
+            None => (None, None),
+        };
+        Ok(json!({
+            "server": self.inner.config.voucher,
+            "account": account.map(|a| Holder::Private(a).to_string()),
+            "native": native.map(|n| n.to_string()),
+            "fee": fee.map(|f| f.to_string()),
+            "reserve": reserve.map(|r| r.to_string()),
+            "pays": matches!((native, reserve), (Some(n), Some(r)) if n >= r),
+            "claiming": *self.inner.claiming_voucher.lock().expect("voucher lock"),
+        }))
+    }
+
+    /// Asks the voucher server for a voucher, sealed to this wallet's key (the proof of work runs
+    /// on blocking threads), registers it from its mint block and syncs: `{"account", "native"}`.
+    /// From then on it pays this wallet's private fees while its note covers a private op's fee
+    /// with a margin. Refusals keep the server's code (`empty`, `rate_limited`, `busy`, …).
+    async fn voucher_claim(&self) -> Result<Value> {
+        let url = self.inner.config.voucher.clone().ok_or_else(|| coded("no_voucher_server", "no voucher server is configured"))?;
+        if let Some(v) = *self.inner.voucher.lock().expect("voucher lock") {
+            return Err(coded("voucher_held", format!("this wallet already has its voucher, Private/{v}")));
+        }
+        {
+            let mut claiming = self.inner.claiming_voucher.lock().expect("voucher lock");
+            ensure!(claiming.is_none(), coded("voucher_claiming", "this wallet is already asking for its voucher"));
+            *claiming = Some("starting");
+        }
+        let stage = |s: Option<&'static str>| *self.inner.claiming_voucher.lock().expect("voucher lock") = s;
+        let result = async {
+            // An answer kept from a try that failed after the server handed it out: the server
+            // won't hand out another, so register that one.
+            let kept = self.inner.config.data_dir.join("voucher-answer.json");
+            let (answer, solve_ms) = match fs::read(&kept).ok().and_then(|b| serde_json::from_slice::<voucher::protocol::VoucherResponse>(&b).ok()) {
+                Some(answer) => (answer, 0),
+                None => {
+                    stage(Some("solving"));
+                    let key = {
+                        let _heavy = self.inner.heavy.lock().await;
+                        self.inner.client.write().await.sealing_key()?
+                    };
+                    let (answer, solve_ms) = voucher::request(&url, &key).await?;
+                    write_private(&kept, &serde_json::to_vec(&answer)?)?;
+                    (answer, solve_ms)
+                }
+            };
+            stage(Some("registering"));
+            let account = {
+                let _heavy = self.inner.heavy.lock().await;
+                let mut client = self.inner.client.write().await;
+                // Registered by a try that failed after it: nothing more to do.
+                match answer.account.parse::<AccountId>().ok().filter(|id| client.wallet.resolve_private_account(*id).is_some()) {
+                    Some(id) => id,
+                    None => client.voucher_register(&answer).await?,
+                }
+            };
+            let file = VoucherFile { account: Holder::Private(account).to_string(), mint_block: answer.mint_block };
+            write_private(&self.inner.config.data_dir.join("voucher.json"), &serde_json::to_vec(&file)?)?;
+            *self.inner.voucher.lock().expect("voucher lock") = Some(account);
+            let _ = fs::remove_file(&kept);
+            stage(Some("syncing"));
+            self.inner.sync_wallet().await?;
+            let native = self.inner.client.read().await.native(Holder::Private(account)).await?;
+            eprintln!("[app] voucher Private/{account}: {native} (solved in {solve_ms} ms)");
+            anyhow::Ok(json!({ "account": Holder::Private(account).to_string(), "native": native.to_string(), "solve_ms": solve_ms }))
+        }
+        .await;
+        stage(None);
+        result
     }
 
     // ---- the screened pool (E10) ----------------------------------------------------------
@@ -998,6 +1124,18 @@ impl Move {
         }
     }
 
+    /// Whether a private account of this wallet would pay its fee (the voucher may then pay it
+    /// instead): a transfer from one, a claim by one, a pool withdrawal or ragequit. A deposit
+    /// comes from a public account, which pays.
+    fn private_payer(&self) -> bool {
+        match *self {
+            Self::Transfer { from, .. } => matches!(from, Holder::Private(_)),
+            Self::FaucetClaim { claimer, .. } => matches!(claimer, Holder::Private(_)),
+            Self::PoolDeposit { .. } => false,
+            Self::PoolWithdraw { .. } | Self::PoolRagequit { .. } => true,
+        }
+    }
+
     /// Refusals with a code, before anything is proven.
     async fn check(&self, client: &Client) -> Result<()> {
         let asof = |h: Holder| if matches!(h, Holder::Private(_)) { " (as of the last sync)" } else { "" };
@@ -1055,6 +1193,12 @@ impl Move {
             Self::FaucetClaim { faucet, asset, claimer, to } => Ok((client.send_faucet_claim(faucet, asset, claimer, to, None).await?, None)),
         }
     }
+}
+
+/// Writes `bytes` to `path`, readable by this user only.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).with_context(|| format!("opening {}", path.display()))?;
+    std::io::Write::write_all(&mut file, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
 fn scan_path(config: &Config) -> PathBuf {
@@ -1264,6 +1408,45 @@ enum Landing {
 }
 
 impl Inner {
+    /// The payer policy, before every tx the app sends: a private op's fee comes from the gas
+    /// voucher while its note covers the fee with a margin (`Client::voucher_pays`), else (or for
+    /// a public op) from whatever the wallet picks. A private op with no `public_signer` that
+    /// neither the voucher nor a private account of this wallet can pay for is refused with
+    /// `out_of_fees`, before the proof. Hold `heavy`: fee params apply to every send.
+    async fn choose_payer(&self, client: &mut Client, private: bool, public_signer: bool) -> Result<()> {
+        let voucher = if private { *self.voucher.lock().expect("voucher lock") } else { None };
+        match client.voucher_pays(voucher).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("[app] can't tell whether the voucher pays ({e:#}): the wallet picks the payer");
+                let _ = client.voucher_pays(None).await;
+                return Ok(());
+            }
+        }
+        if !private || public_signer {
+            return Ok(());
+        }
+        // Only a sure answer refuses: without a fee quote the wallet decides.
+        let Ok(fee) = client.private_op_fee().await else { return Ok(()) };
+        let own: Vec<AccountId> = client
+            .wallet
+            .storage()
+            .key_chain()
+            .account_ids()
+            .filter_map(|(id, _)| match id {
+                wallet::account::AccountIdWithPrivacy::Private(a) if Some(a) != voucher => Some(a),
+                _ => None,
+            })
+            .collect();
+        for a in own {
+            if client.native(Holder::Private(a)).await.unwrap_or(0) >= fee {
+                return Ok(());
+            }
+        }
+        Err(coded("out_of_fees", format!("not enough LEZ for network fees: a private transaction's fee is about {fee} now, and neither the fee voucher nor a private account of this wallet holds that much (pending refunds count after the next sync)")))
+    }
+
     fn job(&self, id: &str) -> Result<Job> {
         self.jobs.lock().expect("jobs lock").get(id).cloned().ok_or_else(|| coded("not_found", format!("no job {id}")))
     }
@@ -1324,6 +1507,10 @@ impl Inner {
         let heavy = self.heavy.lock().await;
         self.update(&job.id, |j| j.state = State::Preparing);
         let mut client = self.client.write().await;
+        let private = job.request.parse().is_ok_and(|p| [p.from, p.owner, p.to].into_iter().flatten().any(|h| matches!(h, Holder::Private(_))));
+        // A public account the op signs with can pay its fee.
+        let public_signer = job.request.parse().is_ok_and(|p| [p.from, p.owner].into_iter().flatten().any(|h| matches!(h, Holder::Public(_))));
+        self.choose_payer(&mut client, private, public_signer).await?;
         // A held supply in a market whose account already holds another's needs a sub-account.
         if job.request.held
             && let Ok(Parsed { market, from: Some(Holder::Private(id)), .. }) = job.request.parse()

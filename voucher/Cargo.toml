@@ -1,0 +1,16 @@
+[package]
+name = "bosphorus-voucher"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# Gas vouchers (docs/plan/voucher-plan.md): the server's wire types, its stateless challenge, the
+# proof of work and the stock and ledger files. No lee_core or wallet types: `bos voucher serve`
+# and the app's client share it, and the tests run without a chain.
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2.workspace = true
+hmac = "0.12"
+hex = "0.4.3"
+rand = "0.8"

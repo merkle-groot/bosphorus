@@ -13,6 +13,7 @@ pub mod lending;
 pub mod pool;
 pub mod proving;
 pub mod tx;
+pub mod voucher;
 
 use std::{borrow::Cow, fmt, str::FromStr};
 

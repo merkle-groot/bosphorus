@@ -69,6 +69,9 @@ struct OpenConfig {
     /// The faucet (onboarding), `Public/<id>`.
     #[serde(default)]
     faucet: Option<String>,
+    /// The gas voucher server's URL (onboarding on v0.4: it pays the first private fees).
+    #[serde(default)]
+    voucher: Option<String>,
 }
 
 fn first_block() -> u64 {
@@ -133,15 +136,16 @@ fn open(config_json: &str) -> Result<(BosApp, Value), Value> {
         .build()
         .map_err(|e| error("failed", format!("starting the runtime: {e}")))?;
     let app = runtime
-        .block_on(App::open(Config { wallet_home: Some(config.wallet_home), lending, data_dir, scan_from: config.scan_from, pool, faucet }))
+        .block_on(App::open(Config { wallet_home: Some(config.wallet_home), lending, data_dir, scan_from: config.scan_from, pool, faucet, voucher: config.voucher }))
         .map_err(|e| json!({ "id": null, "error": ApiError::from_anyhow(&e) }))?;
     let events = tokio::sync::Mutex::new(app.subscribe());
     Ok((BosApp { app, events, runtime }, result))
 }
 
 /// Opens the app on a wallet and resumes its unfinished jobs. `config_json`:
-/// `{"wallet_home", "lending": "Public/<id>", "data_dir"?, "scan_from"?, "pool"?: "Public/<id>", "faucet"?: "Public/<id>"}`. The wallet must exist
+/// `{"wallet_home", "lending": "Public/<id>", "data_dir"?, "scan_from"?, "pool"?: "Public/<id>", "faucet"?: "Public/<id>", "voucher"?: "<url>"}`. The wallet must exist
 /// (`wallet_config.json`, `storage.json`); `data_dir` defaults to `<wallet_home>/bosphorus-app`.
+/// `voucher` is the gas voucher server, for `voucher_claim`.
 ///
 /// The app must be the only writer of that wallet while it is open. It locks the wallet and data
 /// dirs (`bosphorus-app.lock`), so a second app on either, here or in another process (`bos-app`),

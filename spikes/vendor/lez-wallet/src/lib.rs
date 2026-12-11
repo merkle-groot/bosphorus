@@ -1104,6 +1104,85 @@ impl<C: WalletSequencerClient> WalletCore<C> {
         })
     }
 
+    /// Bosphorus: [`Self::create_shared_regular_account`] for an account no transaction touched
+    /// before `from_block` (a gas voucher's mint block): scans `from_block` through the sync cursor,
+    /// not the chain from genesis, and leaves the wallet's history as it is though the group was
+    /// joined. With the cursor below `from_block` nothing is scanned: the next sync finds it. A
+    /// `from_block` past the account's first transition loses that history.
+    pub async fn create_shared_regular_account_from(
+        &mut self,
+        group_name: Label,
+        derivation_id: [u8; 32],
+        from_block: BlockId,
+    ) -> Result<SharedAccountInfo> {
+        let holder = self
+            .storage
+            .key_chain()
+            .group_key_holder(&group_name)
+            .context(format!("Group '{group_name}' not found"))?;
+
+        let keys = holder.derive_regular_shared_account_keys(&derivation_id);
+        let npk = keys.generate_nullifier_public_key();
+        let vpk = keys.generate_viewing_public_key();
+        let account_id = AccountId::from((&npk, &vpk));
+        let entry = SharedAccountEntry {
+            group_label: group_name,
+            derivation: SharedAccountDerivation::Regular { derivation_id },
+            kind: lee_core::PrivateAccountKind::Regular,
+            account: Account::default(),
+        };
+        let from = from_block.max(1);
+        let cursor = self.storage.last_synced_block();
+        let unrecorded = self.storage.key_chain().clone();
+        if from > cursor {
+            self.storage
+                .key_chain_mut()
+                .insert_shared_private_account(account_id, entry);
+        } else {
+            tracing::info!(%account_id, from, cursor, "Scanning shared account from its first block");
+            let poller = self.poller();
+            self.storage
+                .key_chain_mut()
+                .record_caught_up_from(
+                    |key_chain| {
+                        key_chain.insert_shared_private_account(account_id, entry);
+                        Ok(())
+                    },
+                    account_id,
+                    &keys.nullifier_secret_key(),
+                    from,
+                    cursor,
+                    poller.poll_block_range(from..=cursor),
+                )
+                .await?;
+        }
+        self.store_persistent_data().inspect_err(|_| {
+            *self.storage.key_chain_mut() = unrecorded;
+        })?;
+
+        Ok(SharedAccountInfo {
+            account_id,
+            npk,
+            vpk,
+        })
+    }
+
+    /// Bosphorus: the reserve a privacy-preserving transaction of `cycles` public cycles and
+    /// `wire_bytes` serialized bytes takes from a payer whose note covers it, at the sequencer's
+    /// current quote (the fee at the headroom's base fees, plus the tip).
+    pub async fn private_headroom_reserve(&self, cycles: u64, wire_bytes: u64) -> Result<u128> {
+        let quote = self.sequencer_client.get_fee_state().await?;
+        Ok(self.reserve_pricing(&quote, cycles, wire_bytes).headroom_reserve)
+    }
+
+    /// Bosphorus: the fee such a transaction is charged at the sequencer's current quote (plus
+    /// the tip), the least a payer's note must hold: a note short of the headroom reserve is
+    /// reserved whole, down to this.
+    pub async fn private_fee_at_head(&self, cycles: u64, wire_bytes: u64) -> Result<u128> {
+        let quote = self.sequencer_client.get_fee_state().await?;
+        Ok(self.reserve_pricing(&quote, cycles, wire_bytes).fee_at_head)
+    }
+
     /// Get account balance.
     pub async fn get_account_balance(&self, acc: AccountId) -> Result<u128> {
         Ok(self.sequencer_client.get_account_balance(acc).await?)

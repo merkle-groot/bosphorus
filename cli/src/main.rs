@@ -7,6 +7,7 @@ mod lending;
 mod disclose;
 mod pool;
 mod report;
+mod voucher;
 
 use anyhow::{Context as _, Result};
 use bosphorus_client::{Client, Holder, LENDING_ELF, ORACLE_ELF, TOKEN_ELF};
@@ -40,6 +41,9 @@ enum Command {
     /// Solvency proofs (E11): prove a position meets claims without saying which it is.
     #[command(subcommand)]
     Disclose(disclose::DiscloseCmd),
+    /// Gas vouchers: mint them, serve them, redeem one.
+    #[command(subcommand)]
+    Voucher(voucher::VoucherCmd),
     /// A market's utilisation and rates, and optionally a position's health.
     Status(lending::Status),
     /// What a tx published, and a scan for an owner's identifying bytes.
@@ -249,6 +253,10 @@ async fn run(command: Command) -> Result<()> {
     {
         return done;
     }
+    if let Command::Voucher(cmd) = command {
+        // Each subcommand opens the wallet it needs, if any.
+        return voucher::run(cmd).await;
+    }
     if let Command::Programs { write_dir } = &command {
         // No wallet needed.
         for (name, elf) in [("token", TOKEN_ELF), ("oracle", ORACLE_ELF), ("lending", LENDING_ELF), ("pool", bosphorus_client::POOL_ELF), ("faucet", bosphorus_client::FAUCET_ELF), ("disclosure", bosphorus_client::disclosure::DISCLOSURE_ELF)] {
@@ -359,7 +367,7 @@ async fn run(command: Command) -> Result<()> {
             }
             println!("ok");
         }
-        Command::Programs { .. } => unreachable!("handled above"),
+        Command::Programs { .. } | Command::Voucher(_) => unreachable!("handled above"),
         Command::Blocks { from, to, last, summary } => {
             let head = client.last_block().await?;
             let to = to.unwrap_or(head).min(head);
