@@ -121,6 +121,10 @@ fn open(config_json: &str) -> Result<(BosApp, Value), Value> {
         None => None,
     };
     let data_dir = config.data_dir.unwrap_or_else(|| config.wallet_home.join("bosphorus-app"));
+    // Keccak at po2 14 unless the host set RISC0_KECCAK_PO2, as `bos` and `bos-app` do.
+    // SAFETY: it only sets a variable that isn't set yet, before this library starts any thread;
+    // the host doesn't read the RISC0_* variables.
+    unsafe { bosphorus_client::proving::configure() };
     let (keccak_po2, gpu) = bosphorus_client::proving::info();
     let result = json!({
         "id": null,
