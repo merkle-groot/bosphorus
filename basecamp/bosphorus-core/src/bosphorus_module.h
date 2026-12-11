@@ -24,7 +24,7 @@ extern "C" {
 // polls both.
 //
 // Requests to `start`: `create_wallet` {"sequencer", "mnemonic"?, "sync_from"?}, `open`
-// {"lending", "pool"?, "faucet"?, "scan_from"?}, `confirm_wallet` and `discard_wallet` (below), and every method of the app
+// {"lending", "pool"?, "faucet"?, "voucher"?, "scan_from"?}, `confirm_wallet` and `discard_wallet` (below), and every method of the app
 // API but `wait` (it would hold a worker for up to an hour; poll `job` instead).
 //
 // A new wallet (no mnemonic) is unconfirmed until `confirm_wallet`: the view makes one as Welcome
@@ -32,7 +32,7 @@ extern "C" {
 // shown and acknowledged. `discard_wallet` deletes only an unconfirmed wallet (Restore instead, or
 // Basecamp closed before the phrase was seen: nobody could ever recover it).
 //
-// `<persistence>/settings.json` ({"sequencer"?, "lending"?, "pool"?, "faucet"?, "scan_from"?}), if present, fills in what a
+// `<persistence>/settings.json` ({"sequencer"?, "lending"?, "pool"?, "faucet"?, "voucher"?, "scan_from"?}), if present, fills in what a
 // `create_wallet` or `open` request leaves out, and `status` returns it for the view's fields.
 // Its "tokens" object ({"Public/<token id>": "SYMBOL"}) names tokens in the view. Dev only: its "prefill" object ({"transfer_to", "transfer_amount", "amount", "to", "index"},
 // strings) fills the view's input fields at start and on Refresh.

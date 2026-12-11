@@ -34,7 +34,10 @@ Rectangle {
     readonly property string wbtc: app.tokenId("WBTC")
     readonly property bool claimingWbtc: !!app.claiming[wbtc]
     function amountText(raw, id, places) { return Units.format(raw, app.tokenDecimals(id), places === undefined ? 2 : places) }
-    function dropText(id) { var d = app.dropOf(id); return d ? amountText(d.amount, id, 4) : "" }
+    // "" until the token's decimals are known (the markets still loading).
+    function dropText(id) { return app.dropAmount(id) }
+    // "0.15 WBTC", or just "Test WBTC" while the amount isn't known.
+    function dropOrTest(id, symbol) { var t = dropText(id); return t !== "" ? t + " " + symbol : qsTr("Test %1").arg(symbol) }
     function since(t) { return Units.ago(now - t) }
     readonly property string borrowRaw: app.suggestedBorrow()
     readonly property string saveRaw: app.suggestedSave()
@@ -43,26 +46,28 @@ Rectangle {
     readonly property var say: {
         var a = app
         if (next === "starter") {
+            if (a.voucherState === "claiming") return { title: qsTr("Getting network fees"), detail: qsTr("Every transaction pays a small fee in LEZ, private ones too. Your computer is getting a fee voucher from Bosphorus, then it claims your WBTC.") }
+            if (a.voucherState === "failed") return { title: qsTr("No network fees yet"), detail: a.voucherErrorText, button: qsTr("Try again"), enabled: a.online, act: function() { a.startStarter() } }
             if (claimingWbtc) return { title: qsTr("Getting your WBTC"), detail: qsTr("Your computer is proving the claim privately: %1. %2 so far.").arg(a.diveTime).arg(since(a.starterStarted || now)) }
             var wait = a.claimWait("WBTC")
-            return { title: qsTr("Get some test WBTC"), detail: wait !== "" ? wait : qsTr("%1 WBTC, straight into your Private account. Free, and worth nothing.").arg(dropText(wbtc)),
+            return { title: qsTr("Get some test WBTC"), detail: wait !== "" ? wait : qsTr("%1, straight into your Private account. Free, and worth nothing.").arg(dropOrTest(wbtc, "WBTC")),
                      button: qsTr("Get WBTC"), enabled: a.canClaim("WBTC"), act: function() { a.startStarter() } }
         }
         if (next === "borrow") {
             var coaching = a.coachGoal === "borrow"
-            return { title: borrowRaw !== "0" ? qsTr("Borrow %1 USDC against your WBTC").arg(amountText(borrowRaw, usdc, 0)) : qsTr("Borrow USDC against your WBTC"),
+            return { title: borrowRaw !== "0" && app.tokenDecimals(usdc) > 0 ? qsTr("Borrow %1 USDC against your WBTC").arg(amountText(borrowRaw, usdc, 0)) : qsTr("Borrow USDC against your WBTC"),
                      detail: (borrowRaw !== "0" ? qsTr("WBTC could fall about %1% before any is sold. Private: nobody can see who borrowed. ").arg(a.fallPct) : "")
                              + (coaching ? qsTr("Follow the highlights: Markets, then Position.") : qsTr("We'll show you where to click, on Markets and then Position.")),
                      button: coaching ? qsTr("Show me again") : qsTr("Show me"), enabled: true, act: function() { a.startCoach("borrow") } }
         }
         if (next === "save") {
-            if (a.claiming[usdc]) return { title: qsTr("Getting USDC to lend"), detail: qsTr("%1 USDC from the faucet. Your computer is proving the claim: %2.").arg(dropText(usdc)).arg(a.diveTime) }
+            if (a.claiming[usdc]) return { title: qsTr("Getting USDC to lend"), detail: qsTr("%1 from the faucet. Your computer is proving the claim: %2.").arg(dropOrTest(usdc, "USDC")).arg(a.diveTime) }
             if (!a.hasSaveUsdc && !a.claimedLately(usdc)) {
                 var usdcWait = a.claimWait("USDC")
-                return { title: qsTr("Get USDC to lend"), detail: usdcWait !== "" ? usdcWait : qsTr("%1 USDC from the faucet, into your Private account.").arg(dropText(usdc)),
+                return { title: qsTr("Get USDC to lend"), detail: usdcWait !== "" ? usdcWait : qsTr("%1 from the faucet, into your Private account.").arg(dropOrTest(usdc, "USDC")),
                          button: qsTr("Get USDC"), enabled: a.canClaim("USDC"), act: function() { a.claimToken("USDC") } }
             }
-            return { title: qsTr("Lend %1 USDC").arg(amountText(saveRaw, usdc, 0)),
+            return { title: app.tokenDecimals(usdc) > 0 ? qsTr("Lend %1 USDC").arg(amountText(saveRaw, usdc, 0)) : qsTr("Lend your USDC"),
                      detail: qsTr("Lenders earn what borrowers pay. Private too: the market sees new lending, not whose. ")
                              + (a.coachGoal === "save" ? qsTr("Follow the highlights.") : qsTr("We'll show you where.")),
                      button: a.coachGoal === "save" ? qsTr("Show me again") : qsTr("Show me"), enabled: true, act: function() { a.startCoach("save") } }

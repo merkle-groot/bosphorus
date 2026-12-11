@@ -44,8 +44,9 @@ Item {
     // From the core's settings.json (status.settings); the defaults are the LEZ testnet and the
     // programs deployed there (DEPLOYMENTS.md).
     property string sequencerUrl: "https://testnet.lez.logos.co"
-    property string lendingId: "Public/AcRkeyyREyeu2vrNxDXY5We6r4Hgt5vWZ6mX5syQFmyh"
+    property string lendingId: "Public/8JZQ6TiRuVbSsHJQq3GiCh7qvtUJoeQ3uc9MTXsu2w8h"
     property string faucetId: ""
+    property string voucherUrl: ""      // the gas voucher server (settings `voucher`); "" without one
     property var scanFrom: null
     property var tokenNames: ({})
     property var marketIds: []
@@ -54,7 +55,12 @@ Item {
     // Chain and wallet state, replaced (never mutated) so bindings see every change.
     property var info: null
     property var prover: null
-    property var accounts: []
+    property var accounts: []          // `accounts` but the gas voucher: what pickers and zones show
+    property var gasVoucher: null      // the gas voucher's `accounts` entry, or null: it pays private fees
+    // Getting the voucher: "" (not tried, or none to get), "claiming", "ready", "failed".
+    property string voucherState: ""
+    property var voucherError: null
+    property real voucherStarted: 0
     property var pool: null            // `pool`: the screened pool and this wallet's lots; null without one
     property var faucet: null          // `faucet`: its drops and when each can next be claimed; null without one
     property var uiState: ({})         // `ui_state`: { tourDone, hidden }
@@ -160,6 +166,13 @@ Item {
         case "no_pool": return qsTr("No screened pool is set up for this network.")
         case "faucet_cooldown": return qsTr("You've had today's share of this. Come back tomorrow.")
         case "no_faucet": return qsTr("No faucet is set up for this network.")
+        case "empty": return qsTr("Bosphorus has no fee vouchers left right now. Try again later.")
+        case "rate_limited": return qsTr("Too many fee vouchers went to your network (your IP address) today. Try again tomorrow, or from another network.")
+        case "busy": return qsTr("Lots of people are starting at once, and this hour's fee vouchers are gone. Try again in a little while.")
+        case "voucher_unreachable": return qsTr("Can't reach Bosphorus's voucher server. Check your connection and try again.")
+        case "expired": case "replayed": case "bad_solution": return qsTr("The voucher request didn't go through. Try again.")
+        case "no_voucher_server": return qsTr("No voucher server is set up for this network.")
+        case "out_of_fees": return qsTr("Not enough LEZ for network fees. Neither your fee voucher nor your private account holds enough LEZ to pay for this, so nothing was sent.")
         }
         return m.length > 0 ? m : String(error.code || qsTr("Something went wrong"))
     }
@@ -272,6 +285,7 @@ Item {
         if (s.sequencer) root.sequencerUrl = s.sequencer
         if (s.lending) root.lendingId = s.lending
         if (s.faucet) root.faucetId = s.faucet
+        if (s.voucher !== undefined) root.voucherUrl = s.voucher
         if (s.scan_from !== undefined) root.scanFrom = s.scan_from
         if (s.tokens) root.tokenNames = s.tokens
         if (s.markets) root.marketIds = s.markets
@@ -301,7 +315,7 @@ Item {
         premakeWallet()
     }
     // After a discard has finished (its files are gone), a new background wallet can be made.
-    function discarded() { root.premade = false; root.accounts = []; root.starterQueue = []; showWelcome() }
+    function discarded() { root.premade = false; takeAccounts([]); root.starterQueue = []; root.voucherState = ""; showWelcome() }
 
     // The background wallet (see `premade`): made, opened, and its starter claim started.
     function premakeWallet() {
@@ -327,17 +341,18 @@ Item {
         if (!root.premade) { createWallet(words, syncFrom); return }
         root.busy = true
         call("discard_wallet", {}, function() {
-            root.premade = false; root.phrase = ""; root.accounts = []; root.starterQueue = []
+            root.premade = false; root.phrase = ""; takeAccounts([]); root.starterQueue = []; root.voucherState = ""
             createWallet(words, syncFrom)
         }, function(e) { root.busy = false; root.openError = explain(e) })
     }
-    // The phrase was shown and acknowledged: the wallet is kept for good. While its starter is on
-    // its way, the arriving screen explains what comes next.
+    // The phrase was shown and acknowledged: the wallet is kept for good. While its fee voucher or
+    // starter is on its way, or if either failed, the arriving screen says so (never a silent
+    // drop to the main screen).
     function confirmWallet() {
         call("confirm_wallet", {}, function() {
             root.premade = false
             root.phrase = ""
-            if (root.starterRunning) root.welcomeStep = "arriving"
+            if (root.starterRunning || root.starterFailed || root.voucherState === "claiming" || root.voucherState === "failed") root.welcomeStep = "arriving"
             else if (root.accounts.length > 0) enterMain()
             else openWallet(true)
         }, function(e) { root.openError = explain(e) })
@@ -361,12 +376,13 @@ Item {
         if (root.faucetId === "") return
         call("open", openParams(), function(result) {
             root.prover = result.prover
-            call("accounts", {}, function(r) { root.accounts = r; refreshMarkets(false); refreshFaucet(); startStarter() }, function() {})
+            call("accounts", {}, function(r) { takeAccounts(r); refreshMarkets(false); refreshFaucet(); startStarter() }, function() {})
         }, function() {})
     }
     function openParams() {
         var p = { lending: root.lendingId }
         if (root.faucetId !== "") p.faucet = root.faucetId
+        if (root.voucherUrl !== "") p.voucher = root.voucherUrl
         if (root.scanFrom !== null) p.scan_from = root.scanFrom
         return p
     }
@@ -380,7 +396,7 @@ Item {
             root.busy = false
             root.prover = result.prover
             if (fresh) {
-                call("accounts", {}, function(r) { root.accounts = r; root.welcomeStep = "ready" }, function() { enterMain() })
+                call("accounts", {}, function(r) { takeAccounts(r); root.welcomeStep = "ready" }, function() { enterMain() })
                 if (root.restoring) restoreSync()
             } else enterMain()
         }, function(e) { root.busy = false; root.openError = explain(e); root.screen = "welcome" })
@@ -430,7 +446,7 @@ Item {
         root.refreshing = true
         refreshInfo()
         call("accounts", {}, function(r) {
-            root.accounts = r
+            takeAccounts(r)
             if (!Units.isPrivate(root.actAs)) root.actAs = root.privateId
             refreshMarkets(true)
             refreshPool()
@@ -443,6 +459,13 @@ Item {
     }
 
     // ---- onboarding: the faucet, the checklist, the tour ----------------------------------
+
+    // The gas voucher pays fees and nothing else: it's kept apart, out of every account list.
+    function takeAccounts(r) {
+        root.gasVoucher = r.filter(function(a) { return a.voucher === true })[0] || null
+        root.accounts = r.filter(function(a) { return a.voucher !== true })
+        if (root.gasVoucher && root.voucherState === "") root.voucherState = "ready"
+    }
 
     readonly property string everydayId: { for (var i = 0; i < root.accounts.length; i++) if (!Units.isPrivate(root.accounts[i].account)) return root.accounts[i].account; return "" }
     readonly property string privateId: { for (var i = 0; i < root.accounts.length; i++) if (Units.isPrivate(root.accounts[i].account)) return root.accounts[i].account; return "" }
@@ -503,10 +526,17 @@ Item {
         return at.toDateString() === new Date(root.now).toDateString() ? qsTr("Claimed. The next one is ready at %1.").arg(time)
                                                                        : qsTr("Claimed. The next one is ready tomorrow at %1.").arg(time)
     }
-    // Private claims cost nothing: only the cooldown and one claim at a time stop a click.
+    // Only the cooldown, one claim at a time and a voucher on its way stop a click (the fee comes
+    // from the gas voucher, or the Private account's own LEZ).
     function canClaim(symbol) {
         var id = tokenId(symbol), d = dropOf(id)
-        return root.online && root.privateId !== "" && !!d && !root.claiming[id] && (d.next_ms === null || d.next_ms <= root.now)
+        return root.online && root.privateId !== "" && !!d && !root.claiming[id] && root.voucherState !== "claiming" && (d.next_ms === null || d.next_ms <= root.now)
+    }
+    // A drop's amount as text, "" until its token's decimals are known (the markets still loading:
+    // read as base units, 0.15 WBTC showed as 15,000,000).
+    function dropAmount(id, places) {
+        var d = dropOf(id), dec = tokenDecimals(id)
+        return d && dec > 0 ? Units.format(d.amount, dec, places === undefined ? 4 : places) : ""
     }
     // The market lending USDC against `collSym`, "" if none: an unscreened one first (the guide's
     // faucet money is a plain private balance, which a screened market doesn't take).
@@ -533,7 +563,8 @@ Item {
         return other || "WETH"
     }
 
-    // Start invisible: everything below the surface, no LEZ needed (private txs are fee-exempt).
+    // Start invisible: everything below the surface. Private txs pay a fee too (~5.5M LEZ each on
+    // v0.4); a new wallet's come from its gas voucher (docs/plan/voucher-plan.md), not its own LEZ.
     // The path: WBTC lands privately → borrow USDC against it → save USDC (claimed meanwhile).
     // A step stays done once done: paying a loan back doesn't un-borrow (a private job of that op
     // that finished counts too).
@@ -555,16 +586,20 @@ Item {
     function setClaiming(key, on) { var c = Object.assign({}, root.claiming); if (on) c[key] = true; else delete c[key]; root.claiming = c }
 
     // The starter: WBTC, claimed by the private account into itself (one proof), from the moment
-    // a new wallet exists; also the bar's button if it's missing. `starterStarted`: when, for the
-    // arriving screen's clock.
+    // a new wallet exists; also the bar's button if it's missing. With a voucher server and no LEZ
+    // to pay the fee, the gas voucher comes first. `starterStarted`: when, for the arriving
+    // screen's clock.
     property var starterQueue: []
     property real starterStarted: 0
     property bool starterFailed: false     // the last starter claim didn't land
+    property string starterError: ""       // why, in words
     readonly property bool starterRunning: root.starterQueue.length > 0
     function startStarter() {
-        if (root.starterRunning) return
+        if (root.starterRunning || root.voucherState === "claiming") return
         var missing = ["WBTC"].filter(function(s) { return tokenId(s) !== "" && !root.privateHolds(s) && !root.claimedLately(tokenId(s)) })
         if (missing.length === 0) return
+        if (needsVoucher()) { claimVoucher(startStarter); return }
+        root.starterError = ""
         root.starterQueue = missing
         root.starterStarted = Date.now()
         root.starterFailed = false
@@ -573,22 +608,23 @@ Item {
     function nextStarter() {
         if (root.starterQueue.length === 0) return
         var symbol = root.starterQueue[0]
-        claimToken(symbol, function(ok) {
+        claimToken(symbol, function(ok, e) {
             root.starterQueue = ok ? root.starterQueue.slice(1) : []
-            if (!ok) root.starterFailed = true
+            if (!ok) { root.starterFailed = true; root.starterError = e ? explain(e) : "" }
             if (ok && root.starterQueue.length === 0 && root.screen === "main") notify(qsTr("Your WBTC arrived"), qsTr("In your Private account, out of sight"))
             nextStarter()
         })
     }
 
-    // A token drop, claimed by the private account into itself: a private tx, so no fee and
-    // nothing public says who got it. `then(ok)` after it lands or fails.
+    // A token drop, claimed by the private account into itself: a private tx (its fee paid by the
+    // gas voucher while it can), so nothing public says who got it. `then(ok, error)` after it
+    // lands or fails.
     function claimToken(symbol, then) {
         var id = tokenId(symbol)
         if (id === "" || root.claiming[id] || root.privateId === "") { if (then) then(false); return }
         setClaiming(id, true)
-        var d = dropOf(id)
-        var what = d ? Units.format(d.amount, tokenDecimals(id), 4) + " " + symbol : symbol
+        var amount = dropAmount(id)
+        var what = amount !== "" ? amount + " " + symbol : symbol
         call("faucet_claim", { claimer: root.privateId, to: root.privateId, token: id }, function(r) {
             setClaiming(id, false)
             if (!then) notify(qsTr("Got %1").arg(what), qsTr("In your Private account"))
@@ -598,9 +634,35 @@ Item {
             setClaiming(id, false)
             if (e.code !== "faucet_cooldown") report(e)
             refreshAll()
-            if (then) then(e.code === "faucet_cooldown")
+            if (then) then(e.code === "faucet_cooldown", e)
         })
     }
+
+    // The gas voucher (docs/plan/voucher-plan.md): a private account funded by Bosphorus that pays
+    // a new wallet's first private fees (~5.5M LEZ each). Wanted when there's a voucher server and
+    // the Private account holds no LEZ of its own; a restored wallet hasn't got its old one.
+    function needsVoucher() {
+        if (root.voucherUrl === "" || root.gasVoucher !== null || root.voucherState === "ready") return false
+        var n = root.privateId !== "" ? nativeOf(root.privateId) : null
+        return n === null || Units.isZero(String(n))
+    }
+    // Asks for it (a few seconds of proof of work, then the wallet registers it); `then()` once it's here.
+    function claimVoucher(then) {
+        if (root.voucherState === "claiming") return
+        root.voucherState = "claiming"
+        root.voucherError = null
+        root.voucherStarted = Date.now()
+        call("voucher_claim", {}, function(r) {
+            root.voucherState = "ready"
+            root.gasVoucher = { account: r.account, native: r.native, voucher: true, labels: [] }
+            if (then) then()
+        }, function(e) {
+            if (e.code === "voucher_held") { root.voucherState = "ready"; if (then) then(); return }
+            root.voucherState = "failed"
+            root.voucherError = e
+        })
+    }
+    readonly property string voucherErrorText: root.voucherError ? explain(root.voucherError) : ""
 
     // ---- the guide: the first steps on the real screens ---------------------------------------
 

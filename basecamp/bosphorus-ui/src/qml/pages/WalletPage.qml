@@ -530,7 +530,7 @@ Item {
         }
     }
 
-    // LEZ only pays network fees: one quiet card, Everyday / Private / Screened side by side.
+    // LEZ only pays network fees: one quiet card, Everyday / Private / Screened / the fee voucher side by side.
     component FeesCard: Rectangle {
         id: fees
         readonly property var below: page.belowLez
@@ -540,6 +540,9 @@ Item {
             if (below && below.plain) out.push({ label: qsTr("Private LEZ"), raw: below.plain.raw })
             if (below && below.approved) out.push({ label: qsTr("Screened LEZ"), raw: below.approved.raw })
             if (below && below.pending.length > 0) out.push({ label: qsTr("Pending LEZ"), raw: below.pendingRaw })
+            // The gas voucher: pays private fees, isn't an account to pick (BosphorusView.takeAccounts).
+            var gas = page.app.gasVoucher
+            if (gas && gas.native !== null && gas.native !== undefined) out.push({ label: qsTr("Fee voucher (private)"), raw: String(gas.native) })
             return out
         }
         readonly property var items: {

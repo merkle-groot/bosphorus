@@ -82,22 +82,23 @@ std::string BosphorusModule::settingsPath()
     return (std::filesystem::path(instancePersistencePath()) / "settings.json").string();
 }
 
-// The testnet deployment (.testnet/basecamp-settings.json, 2026-11-06), for an install with no
+// The testnet deployment (.testnet/v04/basecamp-settings.json, LEZ v0.4.1, 2026-12-07), for an install with no
 // settings.json of its own (from a catalog): without it the view would point at no faucet and an
 // old lending program.
 static const char* const kTestnetSettings = R"json({
   "sequencer": "https://testnet.lez.logos.co",
-  "lending": "Public/AcRkeyyREyeu2vrNxDXY5We6r4Hgt5vWZ6mX5syQFmyh",
-  "faucet": "Public/JDMRnJaptZBHsqnRvuGWPNUB46bQxEqMZZoAdF4Er7Vs",
-  "scan_from": 75708,
+  "lending": "Public/8JZQ6TiRuVbSsHJQq3GiCh7qvtUJoeQ3uc9MTXsu2w8h",
+  "faucet": "Public/C1bKwgDBAqbprm1feJG61LJeSqFV16DBpts7E3PRJjNC",
+  "voucher": "https://173-249-63-108.sslip.io",
+  "scan_from": 4425,
   "tokens": {
-    "Public/26gcxP55vE4zQJCVcsTa5ffxFCTdZuywGo3bRUh1eLjD": "USDC",
-    "Public/6Hk7M2G7g8K7tEyouBMraaqpzFVPyo382Yu85HZfwjKX": "WETH",
-    "Public/5GPpsFWvNobCpsTxUfixpSUBnJVD7QJFNmKAp6wR6NJ9": "WBTC"
+    "Public/HR8UTAjpFHZiZW7oiK6nSQZscRYzbJuDAJGJjY4NuGDc": "USDC",
+    "Public/GAKQnJnUydrRQVQTGhJaPNfTVSqrJFrYY6VsdKXpajcZ": "WETH",
+    "Public/DuGpyZ9d9nATZPdAZSBSJn4LjsuUU8CvWw3LbModAtp1": "WBTC"
   },
   "markets": [
-    "cdc54d8b77d718dd392f4d477fbfe2b5090c5b7cf4eb58ce68e8e55387abeb2b",
-    "fbf5e259bbe4b8644f1dcf450cd5188273fa5006a955d922d2532f840d3007f4"
+    "ef1accf674f4a8626440b5aca855ed65f2c94a96847276aa020c97aadbd02aa7",
+    "237eef4b9efd76e1444248f0b2a451f43b0d4d35bf256128cab40f0e7ef8d91f"
   ]
 })json";
 
@@ -111,7 +112,7 @@ static json readSettings(const std::string& path)
     json s = file ? json::parse(file, nullptr, false) : json::parse(kTestnetSettings, nullptr, false);
     if (!s.is_object())
         return out;
-    for (const char* key : {"sequencer", "lending", "pool", "faucet"}) {
+    for (const char* key : {"sequencer", "lending", "pool", "faucet", "voucher"}) {
         if (s.contains(key) && s[key].is_string())
             out[key] = s[key];
     }
@@ -288,7 +289,7 @@ std::string BosphorusModule::run(const std::string& method, const std::string& p
         std::lock_guard<std::mutex> lock(m_openMutex);
         if (m_app.load())
             return json{{"id", nullptr}, {"result", json::parse(m_openResult, nullptr, false)}}.dump();
-        for (const char* key : {"lending", "pool", "faucet", "scan_from"}) {
+        for (const char* key : {"lending", "pool", "faucet", "voucher", "scan_from"}) {
             if (!params.contains(key) && defaults.contains(key))
                 params[key] = defaults[key];
         }

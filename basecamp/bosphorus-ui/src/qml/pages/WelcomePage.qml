@@ -292,10 +292,11 @@ Item {
             }
         }
         LogosText {
-            visible: page.app.starterRunning
+            visible: page.app.starterRunning || page.app.voucherState === "claiming"
             Layout.fillWidth: true
             wrapMode: Text.Wrap
-            text: qsTr("Meanwhile, your computer is fetching some test WBTC for you, straight into your private account.")
+            text: page.app.voucherState === "claiming" ? qsTr("Meanwhile, your computer is getting a voucher for network fees, then some test WBTC, straight into your private account.")
+                                                       : qsTr("Meanwhile, your computer is fetching some test WBTC for you, straight into your private account.")
             font.pixelSize: 14
             color: Tide.text2
         }
@@ -343,30 +344,37 @@ Item {
         }
     }
 
-    // Arriving: the starter WBTC is being proven on this computer. Most of the screen is water:
-    // the coin sinks from the surface as the proof runs (by time; a claim isn't a job, so there are
-    // no stages to show), and lands at the bottom, in the Private account. Above, what the network
-    // sees; below, the clock and what comes next. The wallet opens once it has landed (or at once,
-    // by choice).
+    // Arriving: with a voucher server, first the network fees (a gas voucher: a few seconds of
+    // proof of work, then the wallet registers it), then the starter WBTC, proven on this
+    // computer. Most of the screen is water: the coin sinks from the surface as the proof runs (by
+    // time; a claim isn't a job, so there are no stages to show), and lands at the bottom, in the
+    // Private account. Above, what the network sees; below, the clock and what comes next. The
+    // wallet opens once it has landed (or at once, by choice). A failure says what happened, with
+    // a retry.
     Item {
         id: arriving
         anchors.fill: parent
         visible: page.step === "arriving"
         property real now: Date.now()
         onVisibleChanged: now = Date.now()
-        readonly property bool failed: !page.app.starterRunning && page.app.starterFailed
-        readonly property bool landed: !page.app.starterRunning && !page.app.starterFailed
-        readonly property int expectS: page.app.gpu ? 90 : 600
+        // Stage 1: the gas voucher (only with a voucher server).
+        readonly property bool staged: page.app.voucherUrl !== ""
+        readonly property bool gassing: page.app.voucherState === "claiming"
+        readonly property bool gasFailed: page.app.voucherState === "failed"
+        readonly property bool failed: gasFailed || (!gassing && !page.app.starterRunning && page.app.starterFailed)
+        readonly property bool landed: !gassing && !failed && !page.app.starterRunning
+        // A proof the voucher pays takes longer (two private accounts in it: ~70 s on an M1 Air's GPU).
+        readonly property int expectS: page.app.gpu ? 100 : 600
         // The proof is done and the claim went out (the app's `info.sent`): waiting on a block.
         readonly property bool waiting: !landed && !failed && !!(page.app.info && page.app.info.sent)
         readonly property bool late: !landed && !failed && !waiting && secs > expectS * 1.4
-        readonly property int secs: Math.max(0, Math.round((now - page.app.starterStarted) / 1000))
+        readonly property int secs: Math.max(0, Math.round((now - (gassing ? page.app.voucherStarted : page.app.starterStarted)) / 1000))
         // How far down the coin is: by time, never at the bottom before it lands.
-        readonly property real depth: landed ? 1 : failed ? 0 : waiting ? 0.9 : Math.min(0.9, secs / expectS * 0.9)
+        readonly property real depth: landed ? 1 : failed || gassing ? 0 : waiting ? 0.9 : Math.min(0.9, secs / expectS * 0.9)
         readonly property string clock: Math.floor(secs / 60) + ":" + ("0" + secs % 60).slice(-2)
         readonly property string drop: {
-            var id = page.app.tokenId("WBTC"), d = page.app.dropOf(id)
-            return d ? Units.format(d.amount, page.app.tokenDecimals(id), 4) + " " : ""
+            var amount = page.app.dropAmount(page.app.tokenId("WBTC"))
+            return amount !== "" ? amount + " " : ""
         }
         readonly property real surface: water.y
         readonly property int margin: Math.max(32, Math.round(width * 0.06))
@@ -381,7 +389,13 @@ Item {
             y: arriving.surface - height - 34
             spacing: 10
             LogosText {
-                text: arriving.landed ? qsTr("Your WBTC is here.") : arriving.failed ? qsTr("That didn't land.") : arriving.waiting ? qsTr("Your claim is sent") : qsTr("Getting your WBTC")
+                visible: arriving.staged && !arriving.landed
+                text: arriving.gassing || arriving.gasFailed ? qsTr("Step 1 of 2 · Network fees") : qsTr("Step 2 of 2 · Your WBTC")
+                font.pixelSize: 12; font.weight: Font.Bold; font.capitalization: Font.AllUppercase; color: Tide.text3
+            }
+            LogosText {
+                text: arriving.gassing ? qsTr("Getting network fees") : arriving.gasFailed ? qsTr("No network fees yet")
+                    : arriving.landed ? qsTr("Your WBTC is here.") : arriving.failed ? qsTr("That didn't land.") : arriving.waiting ? qsTr("Your claim is sent") : qsTr("Getting your WBTC")
                 font.pixelSize: 44; font.weight: Font.ExtraBold; font.letterSpacing: -44 * 0.035
             }
             LogosText {
@@ -389,8 +403,10 @@ Item {
                 wrapMode: Text.Wrap
                 font.pixelSize: 15
                 color: "#D1FFFFFF"
-                text: arriving.landed ? qsTr("%1test WBTC, out of sight in your Private account. Next: borrow some USDC against it.").arg(arriving.drop)
-                    : arriving.failed ? qsTr("The network didn't take the claim, so nothing moved. Trying again starts a new one.")
+                text: arriving.gassing ? qsTr("Every transaction on this network pays a small fee in LEZ, private ones too. Bosphorus gives new wallets a fee voucher: a private account holding enough LEZ for the first steps. Your computer is asking for one.")
+                    : arriving.gasFailed ? page.app.voucherErrorText + " " + qsTr("Your WBTC claim waits until there's something to pay its fee; nothing was sent.")
+                    : arriving.landed ? qsTr("%1test WBTC, out of sight in your Private account. Next: borrow some USDC against it.").arg(arriving.drop)
+                    : arriving.failed ? (page.app.starterError !== "" ? page.app.starterError : qsTr("The network didn't take the claim, so nothing moved.")) + " " + qsTr("Trying again starts a new one.")
                     : arriving.waiting ? qsTr("Your computer has finished the proof and sent the claim. It will land when the test network makes its next block.")
                     : qsTr("Your computer is proving the claim privately.")
             }
@@ -403,7 +419,8 @@ Item {
             LogosText { text: qsTr("What everyone sees"); font.pixelSize: 13; font.weight: Font.Bold }
             LogosText {
                 width: parent.width; wrapMode: Text.Wrap; font.pixelSize: 13; color: Tide.text2
-                text: arriving.landed ? qsTr("Someone claimed %1test WBTC. They can't see who it was or where it went.").arg(arriving.drop)
+                text: arriving.gassing || arriving.gasFailed ? qsTr("Nothing: the voucher comes straight to this computer, sealed so only it can open it.")
+                    : arriving.landed ? qsTr("Someone claimed %1test WBTC. They can't see who it was or where it went.").arg(arriving.drop)
                                       : arriving.waiting ? qsTr("Someone has sent a claim. They can't see who sent it or where the WBTC is going.")
                                       : qsTr("Nothing yet: the proof is made here, before anything is sent.")
             }
@@ -441,7 +458,7 @@ Item {
             LogosText {
                 anchors.left: parent.right; anchors.leftMargin: 14
                 y: coin.y + (coin.height - height) / 2
-                text: arriving.landed ? qsTr("In Private · Main") : arriving.failed ? "" : qsTr("Sinking out of sight")
+                text: arriving.landed ? qsTr("In Private · Main") : arriving.failed ? "" : arriving.gassing ? qsTr("Waits for its network fee") : qsTr("Sinking out of sight")
                 font.pixelSize: 13; font.weight: Font.Bold; color: Tide.text2
             }
             LogosText {
@@ -466,7 +483,8 @@ Item {
                 LogosText {
                     anchors.verticalCenter: parent.verticalCenter
                     width: 300; wrapMode: Text.Wrap; font.pixelSize: 14; color: Tide.text2
-                    text: arriving.waiting ? (page.app.stalled ? page.app.stalledText : page.app.pace)
+                    text: arriving.gassing ? qsTr("Usually under a minute. Then the WBTC claim is proven here, which takes a minute or two more.")
+                        : arriving.waiting ? (page.app.stalled ? page.app.stalledText : page.app.pace)
                         : arriving.late ? qsTr("Taking longer than usual. It's still proving on this computer; nothing has gone out yet.")
                                         : page.app.gpu ? qsTr("This usually takes a minute or two on the graphics card. Then the claim is sent to the network.")
                                                        : qsTr("Usually about 10 minutes on this computer's processor.")
