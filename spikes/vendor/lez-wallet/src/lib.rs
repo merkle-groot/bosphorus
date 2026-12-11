@@ -249,6 +249,31 @@ fn before_send(tx: &LeeTransaction) {
     let _ = BEFORE_SEND.try_with(|hook| hook(tx.hash()));
 }
 
+/// Bosphorus: `getBlockRange`, halving a range the sequencer refuses as too big (-32008: its
+/// responses are capped at 10 MB, and a testnet block can be ~1.2 MB) down to single blocks. The
+/// blocks come back in order, as from one call.
+pub async fn get_block_range_split(
+    client: &SequencerClient,
+    start_block_id: BlockId,
+    end_block_id: BlockId,
+) -> Result<Vec<Block>, sequencer_service_rpc::ClientError> {
+    let mut blocks = vec![];
+    // Ranges still to fetch, the next one last.
+    let mut pending = vec![(start_block_id, end_block_id)];
+    while let Some((start, end)) = pending.pop() {
+        match RpcClient::get_block_range(client, start, end).await {
+            Ok(got) => blocks.extend(got),
+            Err(sequencer_service_rpc::ClientError::Call(e)) if e.code() == -32008 && start < end => {
+                let mid = start + (end - start) / 2;
+                pending.push((mid + 1, end));
+                pending.push((start, mid));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(blocks)
+}
+
 /// What simulating a public transaction measured, see [`WalletCore::measure_public`].
 struct PublicMeasure {
     cycles: u64,
@@ -441,7 +466,7 @@ impl WalletSequencerClient for SequencerClient {
         start_block_id: BlockId,
         end_block_id: BlockId,
     ) -> Result<Vec<Block>, Self::Error> {
-        RpcClient::get_block_range(self, start_block_id, end_block_id).await
+        get_block_range_split(self, start_block_id, end_block_id).await
     }
 
     async fn get_last_block_id(&self) -> Result<BlockId, Self::Error> {

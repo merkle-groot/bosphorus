@@ -331,7 +331,7 @@ impl AspScanner {
         let mut found = vec![];
         while self.next_block <= last {
             let end = (self.next_block + CHUNK - 1).min(last);
-            for block in rpc.get_block_range(self.next_block, end).await? {
+            for block in wallet::get_block_range_split(&rpc, self.next_block, end).await? {
                 for tx in &block.body.transactions {
                     let context = match tx {
                         LeeTransaction::Public(tx) => &tx.message().public_context,

@@ -1,7 +1,7 @@
 # LEZ v0.4.1's `wallet` crate (lez/wallet at tag v0.4.1, 347821138), vendored through `[patch]`
 # in the workspace manifest. Host-side changes in src/lib.rs, each marked "Bosphorus":
 # `BEFORE_SEND`, so an app saves a tx's hash before it is handed over (findings F10), and a 30 s
-# RPC timeout; for gas vouchers (V2), `create_shared_regular_account_from` (src/lib.rs, with
+# RPC timeout; `get_block_range_split` (halves block ranges over the 10 MB response cap); for gas vouchers (V2), `create_shared_regular_account_from` (src/lib.rs, with
 # `record_caught_up_from` in src/storage/key_chain.rs), `private_headroom_reserve` and
 # `private_fee_at_head` (spikes/vendor/README.md). Workspace deps resolved by hand; the dev-dependencies (its own tests)
 # dropped.

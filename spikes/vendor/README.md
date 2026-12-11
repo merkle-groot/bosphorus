@@ -287,6 +287,11 @@ recursion 0.47, keccak 3.5; NEON evaluator on all 8 cores: rv32im 5.1, recursion
 - `BEFORE_SEND` (`src/lib.rs`): a hook called with a tx's hash right before it goes to the
   sequencer, so an app records it first (findings F10).
 - A 30 s RPC timeout instead of jsonrpsee's 60 (`client_from_config`).
+- `get_block_range_split` (`src/lib.rs`, 2026-12-11): `getBlockRange` that halves a range the
+  sequencer refuses with -32008 ("Response is too big": responses are capped at 10 MB) down to
+  single blocks, and returns the blocks in order. The wallet's `SequencerClient` uses it for every
+  block poll (sync, rescan, a voucher's register), and the client's scanners call it directly.
+  From ~block 13200 the testnet carries ~1.2 MB blocks, and 100-block windows passed 10 MB.
 - **Gas vouchers (V2, 2026-12-08, `docs/spikes/V2-voucher-tools.md`):**
   - `WalletCore::create_shared_regular_account_from(group, derivation_id, from_block)`: registers a
     shared regular account that no tx touched before `from_block` (a voucher's mint block). It

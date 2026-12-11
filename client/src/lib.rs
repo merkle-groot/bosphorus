@@ -288,7 +288,7 @@ impl Client {
         let mut start = from.max(1);
         while start <= to {
             let end = (start + 99).min(to);
-            for block in rpc.get_block_range(start, end).await? {
+            for block in wallet::get_block_range_split(&rpc, start, end).await? {
                 let private = block.body.transactions.iter().filter(|tx| matches!(tx, LeeTransaction::PrivacyPreserving(_))).count();
                 out.push(BlockInfo {
                     id: block.header.block_id,

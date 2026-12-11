@@ -1081,7 +1081,7 @@ impl Scanner {
             let end = (self.next_block + CHUNK - 1).min(last);
             let mut candidates = vec![];
             let mut expected = self.next_block;
-            for block in rpc.get_block_range(self.next_block, end).await? {
+            for block in wallet::get_block_range_split(&rpc, self.next_block, end).await? {
                 let id = block.header.block_id;
                 if id > expected {
                     self.missing.push((expected, id - 1));
